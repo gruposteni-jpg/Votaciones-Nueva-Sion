@@ -1,0 +1,2470 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Sistema de Votación Electrónica | Centro de Capacitación Iglesia de Dios Pentecostal M.I.</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            navy: {
+              950: '#071426',
+              900: '#0F294A',
+              800: '#1A3A63',
+              700: '#264E80',
+              100: '#E7EEF7',
+              50: '#F3F7FC'
+            },
+            gold: {
+              600: '#9A7228',
+              500: '#B48A3E',
+              400: '#CCA456',
+              100: '#F8F1E1',
+              50: '#FCF9F2'
+            }
+          },
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif']
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- Tipografía Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+  <!-- Librerías opcionales para Excel y PDF (cargadas de forma asíncrona sin bloquear la página) -->
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+
+  <style>
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #F8FAFC;
+      color: #0F294A;
+      -webkit-tap-highlight-color: transparent;
+    }
+    @keyframes fadeSlideUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-enter {
+      animation: fadeSlideUp 0.24s ease-out forwards;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased selection:bg-gold-500 selection:text-white">
+
+  <!-- CONTENEDOR RAÍZ: SE RENDERIZA AL INSTANTE SIN PANTALLAS DE CARGA BLOQUEANTES -->
+  <div id="app" class="flex-1 flex flex-col"></div>
+
+  <!-- NOTIFICACIONES TOAST (Sustituye alert) -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-md w-full px-4 pointer-events-none"></div>
+
+  <!-- MODAL DE CONFIRMACIÓN INSTITUCIONAL (Sustituye confirm) -->
+  <div id="modal-overlay" class="fixed inset-0 z-50 hidden items-center justify-center bg-navy-950/70 backdrop-blur-xs p-4">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full p-6 animate-enter">
+      <h3 id="modal-title" class="text-lg font-extrabold text-navy-900 mb-2">Confirmar Acción</h3>
+      <p id="modal-message" class="text-sm text-slate-600 leading-relaxed mb-6"></p>
+      <div class="flex justify-end gap-3">
+        <button id="modal-btn-cancel" type="button" class="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-semibold text-sm hover:bg-slate-50 transition">
+          Cancelar
+        </button>
+        <button id="modal-btn-confirm" type="button" class="px-5 py-2.5 rounded-xl bg-navy-900 text-white font-bold text-sm hover:bg-navy-800 transition shadow">
+          Confirmar
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LÓGICA PRINCIPAL AUTOCONTENIDA (ARRANQUE INMEDIATO + SINCRONIZACIÓN DUAL FIREBASE / MULTI-PESTAÑA) -->
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // 1. CÓDIGO COMPLETO DE GOOGLE APPS SCRIPT PARA COPIAR E INSTALAR
+      // =========================================================================
+      const GOOGLE_APPS_SCRIPT_TEMPLATE = `/**
+ * ============================================================================
+ * SISTEMA DE VOTACIÓN ELECTORAL INSTITUCIONAL (POR RONDAS / PUESTOS)
+ * Centro de Capacitación Iglesia de Dios Pentecostal M.I.
+ * Google Apps Script Intermediario Seguro para Google Sheets
+ * ============================================================================
+ * INSTRUCCIONES DE INSTALACIÓN:
+ * 1. Abra una hoja de cálculo nueva en Google Sheets.
+ * 2. Vaya a Extensiones > Apps Script.
+ * 3. Borre el contenido existente y pegue TODO este código.
+ * 4. Presione "Implementar" > "Nueva implementación".
+ * 5. Tipo: "Aplicación web" | Ejecutar como: "Yo" | Acceso: "Cualquier persona".
+ * 6. Copie la URL generada y péguela en el Panel de Administración.
+ */
+
+function doGet(e) {
+  return ContentService
+    .createTextOutput(JSON.stringify({
+      ok: true,
+      institution: "Centro de Capacitación Iglesia de Dios Pentecostal M.I.",
+      status: "Conectado correctamente"
+    }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  // Bloqueo de concurrencia para evitar colisiones si varias tablets envían votos a la vez
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(25000);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: "Servidor ocupado, reintente en un segundo." });
+  }
+
+  try {
+    var payload = JSON.parse(e.postData.contents);
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    var sheetConfig = getOrCreateSheet(ss, "CONFIGURACIÓN", [
+      "Nombre de la Elección", "Departamento", "Puesto", "Candidatos", "Estado de Ronda", "Última Actualización"
+    ]);
+    var sheetVotes = getOrCreateSheet(ss, "REGISTRO DE VOTOS", [
+      "Fecha y Hora", "Departamento", "Puesto", "Candidato Seleccionado", "Identificador Anónimo de Operación"
+    ]);
+    var sheetResults = getOrCreateSheet(ss, "RESULTADOS", [
+      "Departamento", "Puesto", "Nombre del Candidato", "Cantidad de Votos", "Porcentaje de Votos", "Total de Votos Emitidos", "Votos en Blanco"
+    ]);
+
+    // ACCIÓN 1: SINCRONIZAR ESTRUCTURA DE DEPARTAMENTOS, PUESTOS Y CANDIDATOS
+    if (payload.action === "sync_config") {
+      syncConfigurationSheet(sheetConfig, payload.config);
+      recalculateResultsSheet(sheetVotes, sheetResults, payload.config);
+      return jsonResponse({ ok: true, message: "Configuración sincronizada correctamente." });
+    }
+
+    // ACCIÓN 2: REGISTRAR VOTO CON PREVENCIÓN DE DUPLICADOS POR operationId
+    if (payload.action === "submit_vote") {
+      var operationId = String(payload.operationId || "").trim();
+      if (!operationId) {
+        return jsonResponse({ ok: false, error: "Identificador de operación inválido." });
+      }
+
+      // Verificar si el operationId ya fue guardado anteriormente
+      var lastRow = sheetVotes.getLastRow();
+      if (lastRow > 1) {
+        var existingIds = sheetVotes.getRange(2, 5, lastRow - 1, 1).getValues();
+        for (var i = 0; i < existingIds.length; i++) {
+          if (String(existingIds[i][0]).trim() === operationId) {
+            return jsonResponse({ ok: true, duplicate: true, message: "Voto ya registrado previamente." });
+          }
+        }
+      }
+
+      var timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm:ss");
+      var entries = payload.entries || [];
+      var rowsToAppend = [];
+
+      for (var j = 0; j < entries.length; j++) {
+        var item = entries[j];
+        rowsToAppend.push([
+          timestamp,
+          item.departmentName,
+          item.positionName,
+          item.candidateName,
+          operationId
+        ]);
+      }
+
+      if (rowsToAppend.length > 0) {
+        sheetVotes.getRange(sheetVotes.getLastRow() + 1, 1, rowsToAppend.length, 5).setValues(rowsToAppend);
+      }
+
+      // Actualizar resultados acumulados automáticamente
+      recalculateResultsSheet(sheetVotes, sheetResults, payload.config || null);
+      return jsonResponse({ ok: true, operationId: operationId, recorded: rowsToAppend.length });
+    }
+
+    return jsonResponse({ ok: false, error: "Acción no reconocida." });
+  } catch (error) {
+    return jsonResponse({ ok: false, error: error.toString() });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getOrCreateSheet(ss, name, headers) {
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+  }
+  if (sheet.getLastRow() === 0 && headers && headers.length > 0) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers])
+      .setFontWeight("bold")
+      .setBackground("#0F294A")
+      .setFontColor("#FFFFFF");
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function syncConfigurationSheet(sheetConfig, config) {
+  if (!config) return;
+  sheetConfig.clearContents();
+  var headers = ["Nombre de la Elección", "Departamento", "Puesto", "Candidatos", "Estado de Ronda", "Última Actualización"];
+  sheetConfig.getRange(1, 1, 1, headers.length).setValues([headers])
+    .setFontWeight("bold").setBackground("#0F294A").setFontColor("#FFFFFF");
+
+  var statusMap = { active: "ACTIVA", paused: "PAUSADA", finished: "FINALIZADA" };
+  var statusText = statusMap[config.status] || config.status;
+  var nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm:ss");
+  var rows = [];
+
+  var depts = config.departments || [];
+  for (var d = 0; d < depts.length; d++) {
+    var dept = depts[d];
+    var positions = dept.positions || [];
+    for (var p = 0; p < positions.length; p++) {
+      var pos = positions[p];
+      var cands = (pos.candidates || []).map(function (c) { return c.name; });
+      if (pos.allowBlank) cands.push("Voto en Blanco");
+      var isCurrent = (config.activeDepartmentId === dept.id && config.activePositionId === pos.id);
+      rows.push([
+        config.electionName || "Elección Institucional",
+        dept.name,
+        pos.name,
+        cands.join(", "),
+        isCurrent ? ("RONDA ACTUAL (" + statusText + ")") : "Programada / Completada",
+        nowStr
+      ]);
+    }
+  }
+
+  if (rows.length > 0) {
+    sheetConfig.getRange(2, 1, rows.length, 6).setValues(rows);
+  }
+}
+
+function recalculateResultsSheet(sheetVotes, sheetResults, config) {
+  sheetResults.clearContents();
+  var headers = ["Departamento", "Puesto", "Nombre del Candidato", "Cantidad de Votos", "Porcentaje de Votos", "Total de Votos Emitidos", "Votos en Blanco"];
+  sheetResults.getRange(1, 1, 1, headers.length).setValues([headers])
+    .setFontWeight("bold").setBackground("#0F294A").setFontColor("#FFFFFF");
+
+  var voteLastRow = sheetVotes.getLastRow();
+  var voteData = voteLastRow > 1 ? sheetVotes.getRange(2, 1, voteLastRow - 1, 5).getValues() : [];
+
+  var counts = {};
+  for (var i = 0; i < voteData.length; i++) {
+    var dept = String(voteData[i][1]);
+    var pos = String(voteData[i][2]);
+    var cand = String(voteData[i][3]);
+    var key = dept + "|||" + pos;
+    if (!counts[key]) {
+      counts[key] = { dept: dept, pos: pos, total: 0, blank: 0, candidates: {} };
+    }
+    counts[key].total += 1;
+    if (cand === "Voto en Blanco") {
+      counts[key].blank += 1;
+    } else {
+      counts[key].candidates[cand] = (counts[key].candidates[cand] || 0) + 1;
+    }
+  }
+
+  var outputRows = [];
+  if (config && config.departments) {
+    for (var d = 0; d < config.departments.length; d++) {
+      var deptObj = config.departments[d];
+      for (var p = 0; p < (deptObj.positions || []).length; p++) {
+        var posObj = deptObj.positions[p];
+        var k = deptObj.name + "|||" + posObj.name;
+        var stat = counts[k] || { total: 0, blank: 0, candidates: {} };
+        var cands = posObj.candidates || [];
+        for (var c = 0; c < cands.length; c++) {
+          var cName = cands[c].name;
+          var vCount = stat.candidates[cName] || 0;
+          var pct = stat.total > 0 ? ((vCount / stat.total) * 100).toFixed(2) + "%" : "0.00%";
+          outputRows.push([deptObj.name, posObj.name, cName, vCount, pct, stat.total, stat.blank]);
+        }
+        if (posObj.allowBlank) {
+          var bPct = stat.total > 0 ? ((stat.blank / stat.total) * 100).toFixed(2) + "%" : "0.00%";
+          outputRows.push([deptObj.name, posObj.name, "Voto en Blanco", stat.blank, bPct, stat.total, stat.blank]);
+        }
+      }
+    }
+  } else {
+    for (var key in counts) {
+      var item = counts[key];
+      for (var candName in item.candidates) {
+        var vc = item.candidates[candName];
+        var pStr = item.total > 0 ? ((vc / item.total) * 100).toFixed(2) + "%" : "0.00%";
+        outputRows.push([item.dept, item.pos, candName, vc, pStr, item.total, item.blank]);
+      }
+      if (item.blank > 0) {
+        var bpStr = item.total > 0 ? ((item.blank / item.total) * 100).toFixed(2) + "%" : "0.00%";
+        outputRows.push([item.dept, item.pos, "Voto en Blanco", item.blank, bpStr, item.total, item.blank]);
+      }
+    }
+  }
+
+  if (outputRows.length > 0) {
+    sheetResults.getRange(2, 1, outputRows.length, 7).setValues(outputRows);
+  }
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+      // =========================================================================
+      // 2. PLANTILLA INICIAL DE ELECCIÓN (EDITABLE 100% DESDE ADMIN)
+      // =========================================================================
+      function buildDefaultConfig() {
+        return {
+          electionName: "Elecciones Institucionales 2026",
+          status: "active", // 'active' | 'paused' | 'finished'
+          activeDepartmentId: "dept_junta",
+          activePositionId: "pos_pres",
+          adminPassword: "admin2026",
+          googleAppsScriptUrl: "",
+          updatedAt: new Date().toISOString(),
+          departments: [
+            {
+              id: "dept_junta",
+              name: "Junta Directiva",
+              positions: [
+                {
+                  id: "pos_pres",
+                  name: "Presidente",
+                  maxSelections: 1,
+                  allowBlank: true,
+                  candidates: [
+                    { id: "cand_1", name: "Juan Pérez" },
+                    { id: "cand_2", name: "Carlos Rodríguez" },
+                    { id: "cand_3", name: "Pedro González" }
+                  ]
+                },
+                {
+                  id: "pos_vice",
+                  name: "Vicepresidente",
+                  maxSelections: 1,
+                  allowBlank: true,
+                  candidates: [
+                    { id: "cand_4", name: "María Rodríguez" },
+                    { id: "cand_5", name: "Ana González" },
+                    { id: "cand_6", name: "José Ramírez" }
+                  ]
+                }
+              ]
+            },
+            {
+              id: "dept_evang",
+              name: "Evangelismo",
+              positions: [
+                {
+                  id: "pos_coord",
+                  name: "Coordinador",
+                  maxSelections: 1,
+                  allowBlank: true,
+                  candidates: [
+                    { id: "cand_7", name: "Candidato 1" },
+                    { id: "cand_8", name: "Candidato 2" },
+                    { id: "cand_9", name: "Candidato 3" }
+                  ]
+                }
+              ]
+            }
+          ]
+        };
+      }
+
+      // =========================================================================
+      // 3. ALMACENAMIENTO LOCAL RESILIENTE + SINCRONIZACIÓN ENTRE PESTAÑAS + NUBE
+      // =========================================================================
+      const STORAGE_KEYS = {
+        CONFIG: "cc_idpmi_election_config_v2",
+        VOTES: "cc_idpmi_election_votes_v2"
+      };
+
+      const broadcastChannel = typeof BroadcastChannel !== "undefined"
+        ? new BroadcastChannel("cc_idpmi_voting_sync_channel")
+        : null;
+
+      function loadLocalConfig() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEYS.CONFIG);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.departments)) {
+              return parsed;
+            }
+          }
+        } catch (e) {
+          console.warn("No se pudo leer configuración local:", e);
+        }
+        const def = buildDefaultConfig();
+        saveLocalConfig(def, false);
+        return def;
+      }
+
+      function saveLocalConfig(cfg, notify = true) {
+        try {
+          localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(cfg));
+          if (notify && broadcastChannel) {
+            broadcastChannel.postMessage({ type: "CONFIG_UPDATED", config: cfg });
+          }
+        } catch (e) {
+          console.warn("No se pudo guardar en localStorage:", e);
+        }
+      }
+
+      function loadLocalVotes() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEYS.VOTES);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed;
+          }
+        } catch (e) {
+          console.warn("No se pudieron leer votos locales:", e);
+        }
+        return [];
+      }
+
+      function saveLocalVotes(votesList, notify = true) {
+        try {
+          localStorage.setItem(STORAGE_KEYS.VOTES, JSON.stringify(votesList));
+          if (notify && broadcastChannel) {
+            broadcastChannel.postMessage({ type: "VOTES_UPDATED", votes: votesList });
+          }
+        } catch (e) {
+          console.warn("No se pudieron guardar votos locales:", e);
+        }
+      }
+
+      // =========================================================================
+      // 4. ESTADO GLOBAL DE LA APLICACIÓN (INICIALIZADO SIN ESPERAR RED)
+      // =========================================================================
+      function getInitialMode() {
+        const urlParams = new URLSearchParams(window.location.search);
+        const queryMode = urlParams.get("mode");
+        if (queryMode === "admin" || queryMode === "kiosk") return queryMode;
+
+        const hash = (window.location.hash || "").replace(/^#/, "");
+        if (hash.includes("admin")) return "admin";
+        if (hash.includes("kiosk")) return "kiosk";
+        return null;
+      }
+
+      function safeUpdateUrlMode(mode) {
+        try {
+          if (window.location.protocol === "blob:" || window.location.protocol === "file:") {
+            window.location.hash = mode ? `mode=${mode}` : "";
+            return;
+          }
+          const url = new URL(window.location.href);
+          if (mode) {
+            url.searchParams.set("mode", mode);
+          } else {
+            url.searchParams.delete("mode");
+          }
+          window.history.replaceState({}, "", url);
+        } catch (err) {
+          try {
+            window.location.hash = mode ? `mode=${mode}` : "";
+          } catch (_) {}
+        }
+      }
+
+      function getPublicKioskUrl() {
+        if (window.location.protocol === "blob:" || window.location.protocol === "file:") {
+          return `${window.location.href.split("#")[0]}#mode=kiosk`;
+        }
+        return `${window.location.origin}${window.location.pathname}?mode=kiosk`;
+      }
+
+      const initialMode = getInitialMode();
+
+      const state = {
+        view: initialMode === "admin" ? "admin-login" : (initialMode === "kiosk" ? "kiosk" : "selector"),
+        adminAuthenticated: false,
+        adminTab: "config", // 'config' | 'results' | 'sheets'
+        cloudConnected: false,
+        config: loadLocalConfig(),
+        votes: loadLocalVotes(),
+        kiosk: {
+          step: "welcome", // 'welcome' | 'voting' | 'submitting' | 'thanks'
+          selections: [],
+          operationId: null,
+          countdown: 4,
+          countdownTimer: null,
+          errorMessage: null
+        },
+        resultsFilter: {
+          deptId: "ALL",
+          posId: "ALL"
+        },
+        sheetsSyncing: false,
+        sheetsStatusMsg: null
+      };
+
+      // =========================================================================
+      // 5. CONEXIÓN EN SEGUNDO PLANO CON FIREBASE (NUNCA BLOQUEA LA UI)
+      // =========================================================================
+      let cloudSyncHook = {
+        saveConfig: null,
+        saveVote: null,
+        clearVotes: null
+      };
+
+      async function connectCloudInBackground() {
+        try {
+          if (typeof __firebase_config === "undefined" || !__firebase_config) {
+            return; // Funciona en modo local/Sheets sin bloquear nada
+          }
+          const fbConfig = JSON.parse(__firebase_config);
+          const appId = typeof __app_id !== "undefined" ? __app_id : "cc-idpmi-voting";
+
+          // Importación dinámica protegida con timeout de seguridad
+          const [appMod, authMod, fsMod] = await Promise.all([
+            import("https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js"),
+            import("https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js"),
+            import("https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js")
+          ]);
+
+          const fbApp = appMod.initializeApp(fbConfig);
+          const fbAuth = authMod.getAuth(fbApp);
+          const fbDb = fsMod.getFirestore(fbApp);
+
+          if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
+            await authMod.signInWithCustomToken(fbAuth, __initial_auth_token);
+          } else {
+            await authMod.signInAnonymously(fbAuth);
+          }
+
+          if (!fbAuth.currentUser) return;
+
+          const configRef = fsMod.doc(fbDb, "artifacts", appId, "public", "data", "election_settings", "main_config");
+          const votesColRef = fsMod.collection(fbDb, "artifacts", appId, "public", "data", "election_votes");
+
+          // Verificar documento inicial en la nube
+          const snap = await fsMod.getDoc(configRef);
+          if (!snap.exists()) {
+            await fsMod.setDoc(configRef, state.config);
+          } else {
+            const remoteCfg = snap.data();
+            if (remoteCfg && Array.isArray(remoteCfg.departments)) {
+              applyIncomingConfig(remoteCfg, false);
+            }
+          }
+
+          state.cloudConnected = true;
+
+          // Hooks para persistir en la nube cuando haya cambios
+          cloudSyncHook.saveConfig = async (cfg) => {
+            try {
+              await fsMod.setDoc(configRef, cfg);
+            } catch (e) {
+              console.warn("Error sincronizando config a la nube:", e);
+            }
+          };
+
+          cloudSyncHook.saveVote = async (ballot) => {
+            try {
+              const voteDoc = fsMod.doc(fbDb, "artifacts", appId, "public", "data", "election_votes", ballot.operationId);
+              await fsMod.setDoc(voteDoc, ballot);
+            } catch (e) {
+              console.warn("Error sincronizando voto a la nube:", e);
+            }
+          };
+
+          cloudSyncHook.clearVotes = async () => {
+            try {
+              const allDocs = await fsMod.getDocs(votesColRef);
+              const tasks = [];
+              allDocs.forEach((d) => tasks.push(fsMod.deleteDoc(d.ref)));
+              await Promise.all(tasks);
+            } catch (e) {
+              console.warn("Error limpiando votos en la nube:", e);
+            }
+          };
+
+          // Listener en tiempo real para configuración
+          fsMod.onSnapshot(configRef, (docSnap) => {
+            if (docSnap.exists()) {
+              applyIncomingConfig(docSnap.data(), false);
+            }
+          }, (err) => console.warn("Listener config:", err));
+
+          // Listener en tiempo real para votos
+          fsMod.onSnapshot(votesColRef, (querySnap) => {
+            const mergedMap = new Map();
+            state.votes.forEach(v => mergedMap.set(v.operationId, v));
+            querySnap.forEach((d) => {
+              const data = d.data();
+              if (data && data.operationId) {
+                mergedMap.set(data.operationId, data);
+              }
+            });
+            // Si en la nube se vació la urna intencionalmente
+            if (querySnap.empty && state.votes.length > 0 && state.cloudConnected) {
+              state.votes = [];
+            } else {
+              state.votes = Array.from(mergedMap.values());
+            }
+            saveLocalVotes(state.votes, false);
+            if (state.view === "admin" && state.adminTab === "results") {
+              render();
+            }
+          }, (err) => console.warn("Listener votos:", err));
+
+          render();
+        } catch (err) {
+          console.warn("Iniciado en modo autónomo local / Google Sheets:", err);
+        }
+      }
+
+      // =========================================================================
+      // 6. SINCRONIZACIÓN DE ESTADO Y UTILIDADES
+      // =========================================================================
+      function applyIncomingConfig(incomingCfg, persistCloud = true) {
+        if (!incomingCfg) return;
+        const prevKey = state.config ? `${state.config.activeDepartmentId}_${state.config.activePositionId}_${state.config.status}` : "";
+        const nextKey = `${incomingCfg.activeDepartmentId}_${incomingCfg.activePositionId}_${incomingCfg.status}`;
+
+        state.config = incomingCfg;
+        saveLocalConfig(incomingCfg, true);
+
+        if (persistCloud && cloudSyncHook.saveConfig) {
+          cloudSyncHook.saveConfig(incomingCfg);
+        }
+
+        // Si en la tablet kiosco cambia la ronda o se pausa, reiniciar pantalla inmediatamente
+        if (state.view === "kiosk" && prevKey !== nextKey) {
+          resetKioskSession();
+          return;
+        }
+        render();
+      }
+
+      if (broadcastChannel) {
+        broadcastChannel.onmessage = (event) => {
+          const msg = event.data || {};
+          if (msg.type === "CONFIG_UPDATED" && msg.config) {
+            applyIncomingConfig(msg.config, false);
+          } else if (msg.type === "VOTES_UPDATED" && Array.isArray(msg.votes)) {
+            state.votes = msg.votes;
+            if (state.view === "admin") render();
+          }
+        };
+      }
+
+      window.addEventListener("storage", (e) => {
+        if (e.key === STORAGE_KEYS.CONFIG && e.newValue) {
+          try {
+            applyIncomingConfig(JSON.parse(e.newValue), false);
+          } catch (_) {}
+        } else if (e.key === STORAGE_KEYS.VOTES && e.newValue) {
+          try {
+            state.votes = JSON.parse(e.newValue);
+            if (state.view === "admin") render();
+          } catch (_) {}
+        }
+      });
+
+      function generateUUID() {
+        if (typeof crypto !== "undefined" && crypto.randomUUID) {
+          return crypto.randomUUID();
+        }
+        return "op-" + Date.now() + "-" + Math.random().toString(36).substring(2, 10);
+      }
+
+      function escapeHtml(str) {
+        if (str === null || str === undefined) return "";
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#039;");
+      }
+
+      function showToast(message, type = "info") {
+        const container = document.getElementById("toast-container");
+        if (!container) return;
+        const colors = {
+          success: "bg-emerald-900 text-white border-emerald-400",
+          error: "bg-rose-900 text-white border-rose-400",
+          warning: "bg-amber-900 text-white border-amber-400",
+          info: "bg-navy-900 text-white border-gold-500"
+        };
+        const el = document.createElement("div");
+        el.className = `pointer-events-auto px-4 py-3 rounded-xl shadow-xl border-l-4 text-sm font-medium animate-enter ${colors[type] || colors.info}`;
+        el.textContent = message;
+        container.appendChild(el);
+        setTimeout(() => {
+          el.style.opacity = "0";
+          el.style.transition = "opacity 0.25s ease";
+          setTimeout(() => el.remove(), 250);
+        }, 3800);
+      }
+
+      function showConfirmModal(title, message, onConfirm, confirmText = "Confirmar", danger = false) {
+        const overlay = document.getElementById("modal-overlay");
+        const titleEl = document.getElementById("modal-title");
+        const msgEl = document.getElementById("modal-message");
+        const btnCancel = document.getElementById("modal-btn-cancel");
+        const btnConfirm = document.getElementById("modal-btn-confirm");
+
+        titleEl.textContent = title;
+        msgEl.textContent = message;
+        btnConfirm.textContent = confirmText;
+        btnConfirm.className = danger
+          ? "px-5 py-2.5 rounded-xl bg-rose-700 text-white font-bold text-sm hover:bg-rose-800 transition shadow"
+          : "px-5 py-2.5 rounded-xl bg-navy-900 text-white font-bold text-sm hover:bg-navy-800 transition shadow";
+
+        overlay.classList.remove("hidden");
+        overlay.classList.add("flex");
+
+        const close = () => {
+          overlay.classList.add("hidden");
+          overlay.classList.remove("flex");
+        };
+
+        btnCancel.onclick = close;
+        btnConfirm.onclick = () => {
+          close();
+          if (onConfirm) onConfirm();
+        };
+      }
+
+      function copyToClipboard(text, successMessage) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          showToast(successMessage, "success");
+        } catch (err) {
+          showToast("No se pudo copiar automáticamente. Copie el texto manualmente.", "error");
+        }
+        document.body.removeChild(ta);
+      }
+
+      function getLogoSVG(sizeClass = "w-14 h-14") {
+        return `
+          <svg class="${sizeClass} shrink-0" viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <circle cx="40" cy="40" r="37" fill="#0F294A" stroke="#B48A3E" stroke-width="3.5"/>
+            <circle cx="40" cy="40" r="31" stroke="#B48A3E" stroke-width="1" stroke-opacity="0.45"/>
+            <path d="M22 52C28 49 34 50 40 53C46 50 52 49 58 52V40C52 37 46 38 40 41C34 38 28 37 22 40V52Z" fill="#FFFFFF" fill-opacity="0.95"/>
+            <path d="M40 41V53" stroke="#0F294A" stroke-width="2"/>
+            <rect x="37.5" y="16" width="5" height="22" rx="1.5" fill="#B48A3E"/>
+            <rect x="31" y="22.5" width="18" height="4.5" rx="1.5" fill="#B48A3E"/>
+            <circle cx="40" cy="12" r="1.5" fill="#CCA456"/>
+          </svg>
+        `;
+      }
+
+      // =========================================================================
+      // 7. INTEGRACIÓN CON GOOGLE SHEETS (GOOGLE APPS SCRIPT)
+      // =========================================================================
+      async function sendPayloadToGoogleSheets(payload) {
+        const scriptUrl = (state.config?.googleAppsScriptUrl || "").trim();
+        if (!scriptUrl) return { ok: true, skipped: true };
+
+        const response = await fetch(scriptUrl, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const data = await response.json();
+        if (data && data.ok === false) {
+          throw new Error(data.error || "Error en Google Sheets");
+        }
+        return data;
+      }
+
+      async function syncConfigWithGoogleSheets() {
+        const scriptUrl = (state.config?.googleAppsScriptUrl || "").trim();
+        if (!scriptUrl) {
+          showToast("Ingrese primero la URL de Google Apps Script.", "warning");
+          return;
+        }
+        state.sheetsSyncing = true;
+        render();
+        try {
+          await sendPayloadToGoogleSheets({
+            action: "sync_config",
+            config: state.config
+          });
+          state.sheetsStatusMsg = {
+            ok: true,
+            time: new Date().toLocaleTimeString(),
+            text: "Conexión verificada. Las pestañas CONFIGURACIÓN, REGISTRO DE VOTOS y RESULTADOS están sincronizadas."
+          };
+          showToast("Sincronización exitosa con Google Sheets.", "success");
+        } catch (err) {
+          state.sheetsStatusMsg = {
+            ok: false,
+            time: new Date().toLocaleTimeString(),
+            text: "No se pudo conectar con la URL proporcionada. Verifique que la implementación permita acceso a 'Cualquier persona'."
+          };
+          showToast("Error al conectar con Google Sheets.", "error");
+        } finally {
+          state.sheetsSyncing = false;
+          render();
+        }
+      }
+
+      // =========================================================================
+      // 8. HELPERS DE RONDAS (1 PUESTO POR RONDA) Y ESTADÍSTICAS
+      // =========================================================================
+      function getFlattenedRounds() {
+        const list = [];
+        (state.config?.departments || []).forEach((dept) => {
+          (dept.positions || []).forEach((pos) => {
+            list.push({
+              departmentId: dept.id,
+              departmentName: dept.name,
+              position: pos
+            });
+          });
+        });
+        return list;
+      }
+
+      function getCurrentRound() {
+        const rounds = getFlattenedRounds();
+        if (rounds.length === 0) return null;
+        const cfg = state.config || {};
+        let idx = rounds.findIndex(
+          r => r.departmentId === cfg.activeDepartmentId && r.position.id === cfg.activePositionId
+        );
+        if (idx < 0) idx = 0;
+        const current = rounds[idx];
+        const next = idx + 1 < rounds.length ? rounds[idx + 1] : null;
+        return {
+          index: idx,
+          total: rounds.length,
+          departmentId: current.departmentId,
+          departmentName: current.departmentName,
+          position: current.position,
+          nextRound: next
+        };
+      }
+
+      function computeStatistics() {
+        const totalBallots = state.votes.length;
+        let totalSelections = 0;
+        let totalBlanks = 0;
+        const posMap = {};
+
+        state.votes.forEach((ballot) => {
+          (ballot.entries || []).forEach((entry) => {
+            totalSelections += 1;
+            if (entry.candidateId === "__BLANK__") totalBlanks += 1;
+            if (!posMap[entry.positionId]) {
+              posMap[entry.positionId] = { total: 0, blank: 0, byCand: {} };
+            }
+            posMap[entry.positionId].total += 1;
+            if (entry.candidateId === "__BLANK__") {
+              posMap[entry.positionId].blank += 1;
+            } else {
+              posMap[entry.positionId].byCand[entry.candidateId] =
+                (posMap[entry.positionId].byCand[entry.candidateId] || 0) + 1;
+            }
+          });
+        });
+
+        const breakdown = [];
+        (state.config?.departments || []).forEach((dept) => {
+          (dept.positions || []).forEach((pos) => {
+            const pStat = posMap[pos.id] || { total: 0, blank: 0, byCand: {} };
+            const rows = [];
+            (pos.candidates || []).forEach((cand) => {
+              const votes = pStat.byCand[cand.id] || 0;
+              const pct = pStat.total > 0 ? (votes / pStat.total) * 100 : 0;
+              rows.push({
+                candidateName: cand.name,
+                isBlank: false,
+                votes,
+                percentage: pct
+              });
+            });
+            if (pos.allowBlank) {
+              const bPct = pStat.total > 0 ? (pStat.blank / pStat.total) * 100 : 0;
+              rows.push({
+                candidateName: "Voto en Blanco",
+                isBlank: true,
+                votes: pStat.blank,
+                percentage: bPct
+              });
+            }
+            breakdown.push({
+              departmentId: dept.id,
+              departmentName: dept.name,
+              positionId: pos.id,
+              positionName: pos.name,
+              totalVotes: pStat.total,
+              blankVotes: pStat.blank,
+              rows
+            });
+          });
+        });
+
+        return { totalBallots, totalSelections, totalBlanks, breakdown };
+      }
+
+      // =========================================================================
+      // 9. LÓGICA DE VOTACIÓN PÚBLICA (KIOSCO DIRECTO SIN CONFIRMACIÓN)
+      // =========================================================================
+      function resetKioskSession() {
+        if (state.kiosk.countdownTimer) {
+          clearInterval(state.kiosk.countdownTimer);
+          state.kiosk.countdownTimer = null;
+        }
+        state.kiosk = {
+          step: "welcome",
+          selections: [],
+          operationId: null,
+          countdown: 4,
+          countdownTimer: null,
+          errorMessage: null
+        };
+        render();
+      }
+
+      function startVotingSession() {
+        const round = getCurrentRound();
+        if (state.config?.status !== "active" || !round) {
+          showToast("La ronda de votación no está abierta actualmente.", "warning");
+          return;
+        }
+        state.kiosk = {
+          step: "voting",
+          selections: [],
+          operationId: generateUUID(),
+          countdown: 4,
+          countdownTimer: null,
+          errorMessage: null
+        };
+        render();
+      }
+
+      function toggleCandidate(candId, maxSelections, isBlank) {
+        const current = [...(state.kiosk.selections || [])];
+        if (isBlank) {
+          state.kiosk.selections = current.includes("__BLANK__") ? [] : ["__BLANK__"];
+          render();
+          return;
+        }
+
+        const filtered = current.filter(id => id !== "__BLANK__");
+        const existsIdx = filtered.indexOf(candId);
+
+        if (existsIdx > -1) {
+          filtered.splice(existsIdx, 1);
+        } else {
+          if (maxSelections === 1) {
+            state.kiosk.selections = [candId];
+            render();
+            return;
+          }
+          if (filtered.length >= maxSelections) {
+            showToast(`Máximo ${maxSelections} candidato(s) permitidos en este puesto.`, "warning");
+            return;
+          }
+          filtered.push(candId);
+        }
+        state.kiosk.selections = filtered;
+        render();
+      }
+
+      async function submitVoteDirect() {
+        if (state.kiosk.step === "submitting") return;
+        const round = getCurrentRound();
+        if (!round || !round.position) return;
+
+        const selectedIds = state.kiosk.selections || [];
+        if (selectedIds.length === 0) return;
+
+        const opId = state.kiosk.operationId || generateUUID();
+        state.kiosk.operationId = opId;
+
+        const entries = [];
+        selectedIds.forEach((selId) => {
+          if (selId === "__BLANK__") {
+            entries.push({
+              departmentId: round.departmentId,
+              departmentName: round.departmentName,
+              positionId: round.position.id,
+              positionName: round.position.name,
+              candidateId: "__BLANK__",
+              candidateName: "Voto en Blanco"
+            });
+          } else {
+            const cand = (round.position.candidates || []).find(c => c.id === selId);
+            if (cand) {
+              entries.push({
+                departmentId: round.departmentId,
+                departmentName: round.departmentName,
+                positionId: round.position.id,
+                positionName: round.position.name,
+                candidateId: cand.id,
+                candidateName: cand.name
+              });
+            }
+          }
+        });
+
+        state.kiosk.step = "submitting";
+        state.kiosk.errorMessage = null;
+        render();
+
+        try {
+          const ballotRecord = {
+            operationId: opId,
+            electionName: state.config.electionName,
+            departmentId: round.departmentId,
+            departmentName: round.departmentName,
+            positionId: round.position.id,
+            positionName: round.position.name,
+            timestamp: new Date().toISOString(),
+            entries
+          };
+
+          // 1. Evitar duplicados locales y guardar inmediatamente
+          if (!state.votes.some(v => v.operationId === opId)) {
+            state.votes.push(ballotRecord);
+            saveLocalVotes(state.votes, true);
+          }
+
+          // 2. Sincronizar en la nube si está activa
+          if (cloudSyncHook.saveVote) {
+            await cloudSyncHook.saveVote(ballotRecord);
+          }
+
+          // 3. Enviar a Google Sheets si hay URL configurada
+          if ((state.config?.googleAppsScriptUrl || "").trim()) {
+            await sendPayloadToGoogleSheets({
+              action: "submit_vote",
+              operationId: opId,
+              entries,
+              config: state.config
+            });
+          }
+
+          // 4. Mostrar pantalla de agradecimiento y reiniciar automáticamente en 4s
+          state.kiosk.step = "thanks";
+          state.kiosk.countdown = 4;
+          render();
+
+          state.kiosk.countdownTimer = setInterval(() => {
+            state.kiosk.countdown -= 1;
+            if (state.kiosk.countdown <= 0) {
+              resetKioskSession();
+            } else {
+              const span = document.getElementById("kiosk-countdown");
+              if (span) span.textContent = state.kiosk.countdown;
+            }
+          }, 1000);
+        } catch (err) {
+          console.error("Error enviando voto a Google Sheets:", err);
+          state.kiosk.step = "voting";
+          state.kiosk.errorMessage = "Error de red al enviar a Google Sheets. Verifique su Wi-Fi y presione 'ENVIAR VOTO' nuevamente.";
+          render();
+        }
+      }
+
+      // =========================================================================
+      // 10. EXPORTACIÓN REAL A EXCEL Y PDF
+      // =========================================================================
+      function exportExcel() {
+        if (typeof XLSX === "undefined") {
+          showToast("El módulo de Excel está cargando, intente en 2 segundos.", "warning");
+          return;
+        }
+        const stats = computeStatistics();
+        const wb = XLSX.utils.book_new();
+
+        const summaryRows = [
+          ["CENTRO DE CAPACITACIÓN IGLESIA DE DIOS PENTECOSTAL M.I."],
+          ["ACTA OFICIAL DE RESULTADOS - " + (state.config?.electionName || "")],
+          ["Fecha de generación:", new Date().toLocaleString()],
+          ["Total de boletas emitidas:", stats.totalBallots],
+          [],
+          ["Departamento", "Puesto", "Candidato / Opción", "Votos", "Porcentaje (%)", "Total Votos Puesto", "Votos en Blanco"]
+        ];
+
+        stats.breakdown.forEach((item) => {
+          item.rows.forEach((r) => {
+            summaryRows.push([
+              item.departmentName,
+              item.positionName,
+              r.candidateName,
+              r.votes,
+              Number(r.percentage.toFixed(2)),
+              item.totalVotes,
+              item.blankVotes
+            ]);
+          });
+        });
+
+        const ws1 = XLSX.utils.aoa_to_sheet(summaryRows);
+        XLSX.utils.book_append_sheet(wb, ws1, "Resultados");
+
+        const logRows = [
+          ["Fecha y Hora", "Departamento", "Puesto", "Candidato Seleccionado", "ID Operación Anónimo"]
+        ];
+        state.votes.forEach((v) => {
+          (v.entries || []).forEach((e) => {
+            logRows.push([
+              new Date(v.timestamp).toLocaleString(),
+              e.departmentName,
+              e.positionName,
+              e.candidateName,
+              v.operationId
+            ]);
+          });
+        });
+        const ws2 = XLSX.utils.aoa_to_sheet(logRows);
+        XLSX.utils.book_append_sheet(wb, ws2, "Registro de Votos");
+
+        XLSX.writeFile(wb, `Resultados_CC_IDPMI_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        showToast("Archivo Excel descargado.", "success");
+      }
+
+      function exportPDF() {
+        if (!window.jspdf || !window.jspdf.jsPDF) {
+          showToast("El módulo PDF está cargando, intente en 2 segundos.", "warning");
+          return;
+        }
+        const { jsPDF } = window.jspdf;
+        const docPdf = new jsPDF();
+        const stats = computeStatistics();
+
+        docPdf.setFillColor(15, 41, 74);
+        docPdf.rect(0, 0, 210, 34, "F");
+        docPdf.setTextColor(255, 255, 255);
+        docPdf.setFontSize(13);
+        docPdf.setFont("helvetica", "bold");
+        docPdf.text("CENTRO DE CAPACITACIÓN IGLESIA DE DIOS PENTECOSTAL M.I.", 14, 14);
+        docPdf.setFontSize(10);
+        docPdf.setTextColor(204, 164, 86);
+        docPdf.text("ACTA OFICIAL DE ESCRUTINIO Y RESULTADOS ELECTORALES", 14, 22);
+        docPdf.setFontSize(8.5);
+        docPdf.setTextColor(226, 232, 240);
+        docPdf.text(`Elección: ${state.config?.electionName || ""}  |  Fecha: ${new Date().toLocaleString()}`, 14, 29);
+
+        docPdf.setTextColor(15, 41, 74);
+        docPdf.setFontSize(10);
+        docPdf.setFont("helvetica", "bold");
+        docPdf.text(`Total Participaciones (Boletas): ${stats.totalBallots}   |   Votos en Blanco: ${stats.totalBlanks}`, 14, 43);
+
+        const bodyRows = [];
+        stats.breakdown.forEach((item) => {
+          item.rows.forEach((r) => {
+            bodyRows.push([
+              item.departmentName,
+              item.positionName,
+              r.candidateName,
+              String(r.votes),
+              r.percentage.toFixed(2) + "%",
+              String(item.totalVotes)
+            ]);
+          });
+        });
+
+        docPdf.autoTable({
+          startY: 48,
+          head: [["Departamento", "Puesto", "Candidato / Opción", "Votos", "%", "Total Puesto"]],
+          body: bodyRows,
+          theme: "grid",
+          headStyles: { fillColor: [15, 41, 74], textColor: [255, 255, 255], fontStyle: "bold" },
+          alternateRowStyles: { fillColor: [243, 247, 252] },
+          styles: { fontSize: 9, cellPadding: 3 }
+        });
+
+        const endY = (docPdf.lastAutoTable?.finalY || 120) + 24;
+        if (endY < 270) {
+          docPdf.setDrawColor(100, 116, 139);
+          docPdf.line(20, endY, 90, endY);
+          docPdf.line(120, endY, 190, endY);
+          docPdf.setFontSize(8.5);
+          docPdf.setTextColor(71, 85, 105);
+          docPdf.text("Presidente Comité Electoral", 31, endY + 5);
+          docPdf.text("Secretario / Escrutador", 137, endY + 5);
+        }
+
+        docPdf.save(`Acta_Elecciones_CC_IDPMI_${new Date().toISOString().slice(0, 10)}.pdf`);
+        showToast("Acta PDF descargada.", "success");
+      }
+
+      // =========================================================================
+      // 11. RENDERIZADO DE INTERFACES (SELECTOR, LOGIN ADMIN, ADMIN, KIOSCO)
+      // =========================================================================
+      function render() {
+        const root = document.getElementById("app");
+        if (!root) return;
+
+        if (state.view === "selector") {
+          root.innerHTML = renderSelectorView();
+          bindSelectorEvents();
+        } else if (state.view === "admin-login") {
+          root.innerHTML = renderAdminLoginView();
+          bindAdminLoginEvents();
+        } else if (state.view === "admin") {
+          if (!state.adminAuthenticated) {
+            state.view = "admin-login";
+            render();
+            return;
+          }
+          root.innerHTML = renderAdminView();
+          bindAdminEvents();
+        } else if (state.view === "kiosk") {
+          root.innerHTML = renderKioskView();
+          bindKioskEvents();
+        }
+      }
+
+      // --- VISTA 1: SELECTOR INICIAL DE MODO ---
+      function renderSelectorView() {
+        return `
+          <div class="flex-1 flex flex-col justify-between bg-slate-50">
+            <header class="bg-navy-900 text-white border-b-4 border-gold-500 shadow-lg">
+              <div class="max-w-5xl mx-auto px-6 py-6 flex items-center gap-4">
+                ${getLogoSVG("w-16 h-16")}
+                <div>
+                  <span class="text-xs font-bold uppercase tracking-widest text-gold-400 block">Sistema Oficial de Elecciones</span>
+                  <h1 class="text-xl sm:text-2xl font-extrabold tracking-tight">Centro de Capacitación Iglesia de Dios Pentecostal M.I.</h1>
+                </div>
+              </div>
+            </header>
+
+            <main class="max-w-4xl w-full mx-auto px-6 py-12 animate-enter">
+              <div class="text-center mb-10">
+                <h2 class="text-2xl sm:text-3xl font-extrabold text-navy-900">Seleccione el Módulo de Acceso</h2>
+                <p class="text-slate-600 mt-2 text-sm sm:text-base">Elija si este dispositivo funcionará como cabina pública de votación o como panel de administración.</p>
+              </div>
+
+              <div class="grid md:grid-cols-2 gap-6">
+                <!-- Tarjeta Pantalla Pública (Tablet) -->
+                <div class="bg-white rounded-3xl border-2 border-slate-200 hover:border-navy-900 p-8 shadow-sm hover:shadow-xl transition flex flex-col justify-between">
+                  <div>
+                    <div class="w-14 h-14 rounded-2xl bg-navy-50 text-navy-900 flex items-center justify-center mb-5 border border-navy-100">
+                      <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                      </svg>
+                    </div>
+                    <h3 class="text-xl font-extrabold text-navy-900">Pantalla Pública de Votación</h3>
+                    <p class="text-slate-600 text-sm mt-2 leading-relaxed">
+                      Para instalar en tablets Android frente a la congregación. Muestra la ronda activa, registra votos directamente y reinicia la pantalla automáticamente tras cada participante.
+                    </p>
+                  </div>
+                  <button id="btn-go-kiosk" type="button" class="mt-8 w-full py-4 px-6 rounded-2xl bg-navy-900 hover:bg-navy-800 text-white font-bold text-base shadow-md transition">
+                    Abrir Pantalla de Votación →
+                  </button>
+                </div>
+
+                <!-- Tarjeta Panel Administrativo -->
+                <div class="bg-white rounded-3xl border-2 border-slate-200 hover:border-gold-500 p-8 shadow-sm hover:shadow-xl transition flex flex-col justify-between">
+                  <div>
+                    <div class="w-14 h-14 rounded-2xl bg-gold-50 text-gold-600 flex items-center justify-center mb-5 border border-gold-100">
+                      <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
+                      </svg>
+                    </div>
+                    <h3 class="text-xl font-extrabold text-navy-900">Administración de Elecciones</h3>
+                    <p class="text-slate-600 text-sm mt-2 leading-relaxed">
+                      Acceso privado con contraseña para configurar departamentos, puestos por ronda, candidatos, conexión con Google Sheets y descarga de actas en Excel y PDF.
+                    </p>
+                  </div>
+                  <button id="btn-go-admin" type="button" class="mt-8 w-full py-4 px-6 rounded-2xl bg-gold-500 hover:bg-gold-600 text-navy-950 font-extrabold text-base shadow-md transition">
+                    Ingresar al Panel Privado →
+                  </button>
+                </div>
+              </div>
+            </main>
+
+            <footer class="py-4 text-center text-xs text-slate-400 border-t border-slate-200 bg-white">
+              Centro de Capacitación Iglesia de Dios Pentecostal M.I. &bull; Sistema Institucional de Votaciones
+            </footer>
+          </div>
+        `;
+      }
+
+      function bindSelectorEvents() {
+        document.getElementById("btn-go-kiosk")?.addEventListener("click", () => {
+          safeUpdateUrlMode("kiosk");
+          state.view = "kiosk";
+          resetKioskSession();
+        });
+        document.getElementById("btn-go-admin")?.addEventListener("click", () => {
+          safeUpdateUrlMode("admin");
+          state.view = "admin-login";
+          render();
+        });
+      }
+
+      // --- VISTA 2: LOGIN ADMINISTRATIVO ---
+      function renderAdminLoginView() {
+        return `
+          <div class="flex-1 flex flex-col items-center justify-center p-6 bg-slate-100">
+            <div class="bg-white rounded-3xl shadow-xl border border-slate-200 max-w-md w-full p-8 animate-enter">
+              <div class="flex flex-col items-center text-center mb-6">
+                ${getLogoSVG("w-16 h-16")}
+                <span class="text-xs font-bold uppercase tracking-widest text-gold-600 mt-4">Acceso Restringido</span>
+                <h1 class="text-xl font-extrabold text-navy-900 mt-1">Panel de Administración</h1>
+                <p class="text-xs text-slate-500 mt-1">Centro de Capacitación Iglesia de Dios Pentecostal M.I.</p>
+              </div>
+
+              <form id="form-admin-login" class="space-y-4">
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Contraseña Administrativa</label>
+                  <input
+                    type="password"
+                    id="input-login-password"
+                    required
+                    autofocus
+                    placeholder="Ingrese su contraseña..."
+                    class="w-full px-4 py-3.5 rounded-xl border-2 border-slate-200 focus:border-navy-900 focus:outline-none text-base font-semibold"
+                  />
+                  <p class="text-[11px] text-slate-400 mt-1.5">Contraseña inicial predeterminada: <strong class="text-slate-600">admin2026</strong></p>
+                </div>
+
+                <button type="submit" class="w-full py-3.5 rounded-xl bg-navy-900 hover:bg-navy-800 text-white font-bold text-base shadow-md transition">
+                  Acceder al Panel
+                </button>
+              </form>
+
+              <div class="mt-6 pt-4 border-t border-slate-100 text-center">
+                <button id="btn-back-selector" type="button" class="text-xs font-semibold text-slate-500 hover:text-navy-900">
+                  ← Volver a selección de pantalla
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function bindAdminLoginEvents() {
+        document.getElementById("form-admin-login")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const pass = document.getElementById("input-login-password")?.value || "";
+          const validPass = state.config?.adminPassword || "admin2026";
+          if (pass === validPass) {
+            state.adminAuthenticated = true;
+            state.view = "admin";
+            render();
+          } else {
+            showToast("Contraseña incorrecta. Intente nuevamente.", "error");
+          }
+        });
+
+        document.getElementById("btn-back-selector")?.addEventListener("click", () => {
+          safeUpdateUrlMode(null);
+          state.view = "selector";
+          render();
+        });
+      }
+
+      // --- VISTA 3: PANEL PRIVADO DE ADMINISTRACIÓN ---
+      function renderAdminView() {
+        const cfg = state.config;
+        const round = getCurrentRound();
+        const kioskUrl = getPublicKioskUrl();
+
+        return `
+          <div class="min-h-screen flex flex-col bg-slate-50">
+            <!-- Barra Superior Institucional -->
+            <header class="bg-navy-900 text-white border-b-4 border-gold-500 shadow-md">
+              <div class="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+                <div class="flex items-center gap-3.5">
+                  ${getLogoSVG("w-12 h-12")}
+                  <div>
+                    <span class="text-[11px] font-bold uppercase tracking-widest text-gold-400 block">Panel Administrativo Privado</span>
+                    <h1 class="text-base sm:text-lg font-extrabold leading-tight">Centro de Capacitación Iglesia de Dios Pentecostal M.I.</h1>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <button id="btn-copy-kiosk-url" type="button" class="px-3.5 py-2 rounded-xl bg-navy-800 hover:bg-navy-700 border border-navy-700 text-xs font-bold text-gold-400 transition">
+                    Copiar Enlace para Tablets
+                  </button>
+                  <button id="btn-open-kiosk-preview" type="button" class="px-3.5 py-2 rounded-xl bg-gold-500 hover:bg-gold-600 text-navy-950 text-xs font-extrabold transition">
+                    Ver Pantalla Kiosco
+                  </button>
+                  <button id="btn-admin-logout" type="button" class="px-3.5 py-2 rounded-xl bg-rose-900/60 hover:bg-rose-800 text-rose-100 text-xs font-bold transition">
+                    Cerrar Sesión
+                  </button>
+                </div>
+              </div>
+
+              <!-- Pestañas del Panel -->
+              <div class="max-w-7xl mx-auto px-4 sm:px-6 flex gap-2 overflow-x-auto pt-1">
+                <button data-tab="config" class="admin-tab-btn px-5 py-3 text-sm font-bold rounded-t-xl transition whitespace-nowrap ${state.adminTab === "config" ? "bg-slate-50 text-navy-900" : "text-slate-300 hover:text-white"}">
+                  1. Configuración y Rondas
+                </button>
+                <button data-tab="results" class="admin-tab-btn px-5 py-3 text-sm font-bold rounded-t-xl transition whitespace-nowrap ${state.adminTab === "results" ? "bg-slate-50 text-navy-900" : "text-slate-300 hover:text-white"}">
+                  2. Resultados y Actas (${state.votes.length})
+                </button>
+                <button data-tab="sheets" class="admin-tab-btn px-5 py-3 text-sm font-bold rounded-t-xl transition whitespace-nowrap ${state.adminTab === "sheets" ? "bg-slate-50 text-navy-900" : "text-slate-300 hover:text-white"}">
+                  3. Google Sheets y Guía
+                </button>
+              </div>
+            </header>
+
+            <!-- Contenido Principal de la Pestaña Activa -->
+            <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8">
+              ${state.adminTab === "config" ? renderAdminConfigTab(cfg, round) : ""}
+              ${state.adminTab === "results" ? renderAdminResultsTab() : ""}
+              ${state.adminTab === "sheets" ? renderAdminSheetsTab(kioskUrl) : ""}
+            </main>
+          </div>
+        `;
+      }
+
+      function renderAdminConfigTab(cfg, round) {
+        const allRounds = getFlattenedRounds();
+        const votesInRound = round
+          ? state.votes.filter(v => (v.entries || []).some(e => e.positionId === round.position.id)).length
+          : 0;
+
+        return `
+          <div class="space-y-8 animate-enter">
+            <!-- PANEL DE CONTROL DE RONDA ACTIVA (1 PUESTO POR RONDA) -->
+            <section class="bg-navy-900 text-white rounded-3xl shadow-xl border-2 border-gold-500 p-6 sm:p-8">
+              <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-6 pb-6 border-b border-navy-700">
+                <div>
+                  <div class="flex items-center gap-2.5 mb-2">
+                    <span class="px-3 py-1 rounded-full bg-gold-500 text-navy-950 font-extrabold text-xs uppercase tracking-wider">
+                      Ronda Activa (1 Puesto por Ronda)
+                    </span>
+                    ${round ? `<span class="text-xs font-bold text-gold-400">Ronda ${round.index + 1} de ${round.total}</span>` : ""}
+                  </div>
+                  ${round ? `
+                    <h2 class="text-2xl sm:text-3xl font-extrabold">
+                      ${escapeHtml(round.departmentName)} &mdash; <span class="text-gold-400">${escapeHtml(round.position.name)}</span>
+                    </h2>
+                    <p class="text-sm text-slate-300 mt-1">
+                      Votos registrados en esta ronda: <strong class="text-white text-base">${votesInRound}</strong>
+                      &bull; Estado en tablets:
+                      <strong class="${cfg.status === "active" ? "text-emerald-400" : "text-amber-300"}">
+                        ${cfg.status === "active" ? "ABIERTA PARA VOTAR" : (cfg.status === "finished" ? "FINALIZADA" : "EN PAUSA")}
+                      </strong>
+                    </p>
+                  ` : `
+                    <h2 class="text-xl font-bold text-amber-300">Agregue al menos un departamento y puesto para comenzar</h2>
+                  `}
+                </div>
+
+                <!-- Botones de Control de Ronda -->
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <button data-status="active" class="btn-status px-5 py-3 rounded-xl text-sm font-extrabold transition ${cfg.status === "active" ? "bg-emerald-500 text-navy-950 ring-2 ring-white shadow-lg" : "bg-emerald-700 hover:bg-emerald-600 text-white"}">
+                    ▶ Abrir Ronda
+                  </button>
+                  <button data-status="paused" class="btn-status px-5 py-3 rounded-xl text-sm font-extrabold transition ${cfg.status === "paused" ? "bg-amber-400 text-navy-950 ring-2 ring-white shadow-lg" : "bg-navy-800 hover:bg-navy-700 text-amber-300 border border-amber-400/40"}">
+                    ⏸ Pausar Ronda
+                  </button>
+                  ${round && round.nextRound ? `
+                    <button id="btn-next-round" class="px-5 py-3 rounded-xl bg-gold-500 hover:bg-gold-400 text-navy-950 font-extrabold text-sm shadow-lg transition">
+                      Siguiente Puesto (${escapeHtml(round.nextRound.position.name)}) →
+                    </button>
+                  ` : ""}
+                  <button data-status="finished" class="btn-status px-4 py-3 rounded-xl text-sm font-bold transition ${cfg.status === "finished" ? "bg-rose-600 text-white ring-2 ring-white shadow-lg" : "bg-navy-800 hover:bg-rose-900 text-slate-200 border border-navy-700"}">
+                    ⏹ Finalizar Elección
+                  </button>
+                </div>
+              </div>
+
+              <!-- Selectores Directos de Departamento y Puesto Activo -->
+              <div class="pt-5 grid sm:grid-cols-2 lg:grid-cols-3 gap-4 items-end">
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-gold-400 mb-1.5">1. Departamento</label>
+                  <select id="sel-round-dept" class="w-full px-4 py-3 rounded-xl bg-navy-950 border border-navy-700 text-white font-bold text-sm focus:border-gold-500 focus:outline-none">
+                    ${(cfg.departments || []).map(d => `
+                      <option value="${d.id}" ${round && round.departmentId === d.id ? "selected" : ""}>${escapeHtml(d.name)}</option>
+                    `).join("")}
+                  </select>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-gold-400 mb-1.5">2. Puesto a Elegir en esta Ronda</label>
+                  <select id="sel-round-pos" class="w-full px-4 py-3 rounded-xl bg-navy-950 border border-navy-700 text-white font-bold text-sm focus:border-gold-500 focus:outline-none">
+                    ${allRounds
+                      .filter(r => !round || r.departmentId === round.departmentId)
+                      .map(r => `
+                        <option value="${r.position.id}" ${round && round.position.id === r.position.id ? "selected" : ""}>${escapeHtml(r.position.name)}</option>
+                      `).join("")}
+                  </select>
+                </div>
+
+                <div class="text-xs text-slate-300 bg-navy-950/60 p-3.5 rounded-xl border border-navy-800">
+                  Puedes cambiar de puesto o agregar nuevos cargos de desempate en cualquier momento entre rondas.
+                </div>
+              </div>
+            </section>
+
+            <!-- NOMBRE DE LA ELECCIÓN Y SEGURIDAD -->
+            <section class="bg-white rounded-2xl border border-slate-200 shadow-xs p-6">
+              <div class="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-slate-100">
+                <div class="flex-1">
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">Nombre Oficial de la Elección</label>
+                  <div class="flex flex-col sm:flex-row gap-3">
+                    <input type="text" id="inp-election-name" value="${escapeHtml(cfg.electionName)}" class="flex-1 px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-navy-900 focus:outline-none font-bold text-navy-900 text-base" />
+                    <button id="btn-save-name" class="px-5 py-3 rounded-xl bg-navy-900 hover:bg-navy-800 text-white font-bold text-sm transition shrink-0">
+                      Guardar Nombre
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <input type="text" id="inp-new-pass" placeholder="Nueva contraseña admin" class="px-3.5 py-3 rounded-xl border border-slate-300 text-sm w-48" />
+                  <button id="btn-save-pass" class="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold transition shrink-0">
+                    Cambiar Clave
+                  </button>
+                </div>
+              </div>
+
+              <div class="pt-5 flex flex-wrap items-center gap-3">
+                <button id="btn-new-election" class="px-4 py-2.5 rounded-xl bg-gold-100 hover:bg-gold-200 text-navy-950 font-bold text-sm border border-gold-400 transition">
+                  + Nueva Elección en Blanco
+                </button>
+                <button id="btn-restore-sample" class="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-sm transition">
+                  Cargar Ejemplo Institucional
+                </button>
+              </div>
+            </section>
+
+            <!-- ESTRUCTURA DE DEPARTAMENTOS, PUESTOS Y CANDIDATOS -->
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 class="text-xl font-extrabold text-navy-900">Departamentos, Puestos y Candidatos</h2>
+                <p class="text-sm text-slate-500">Configure los departamentos y puestos sin límite. Presione <strong>"▶ Activar esta Ronda"</strong> en el puesto que desee abrir.</p>
+              </div>
+              <button id="btn-add-dept" class="px-5 py-3 rounded-xl bg-navy-900 hover:bg-navy-800 text-white font-bold text-sm shadow transition shrink-0">
+                + Agregar Departamento
+              </button>
+            </div>
+
+            <div class="space-y-6">
+              ${(cfg.departments || []).map((dept, dIdx) => `
+                <div class="bg-white rounded-2xl border-2 border-slate-200 shadow-xs overflow-hidden">
+                  <div class="bg-navy-50 px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                    <div class="flex items-center gap-3 flex-1 min-w-[240px]">
+                      <span class="w-8 h-8 rounded-lg bg-navy-900 text-gold-400 font-extrabold text-sm flex items-center justify-center shrink-0">${dIdx + 1}</span>
+                      <input type="text" data-didx="${dIdx}" value="${escapeHtml(dept.name)}" class="inp-dept-name font-extrabold text-lg text-navy-900 bg-white px-3.5 py-1.5 rounded-xl border border-slate-300 focus:border-navy-900 focus:outline-none w-full max-w-md" />
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <button data-didx="${dIdx}" data-dir="-1" class="btn-move-dept p-2 rounded-lg bg-white border border-slate-300 text-slate-700 disabled:opacity-40" ${dIdx === 0 ? "disabled" : ""}>↑</button>
+                      <button data-didx="${dIdx}" data-dir="1" class="btn-move-dept p-2 rounded-lg bg-white border border-slate-300 text-slate-700 disabled:opacity-40" ${dIdx === cfg.departments.length - 1 ? "disabled" : ""}>↓</button>
+                      <button data-didx="${dIdx}" class="btn-add-pos px-3.5 py-2 rounded-xl bg-gold-500 hover:bg-gold-600 text-navy-950 font-bold text-xs transition">+ Agregar Puesto</button>
+                      <button data-didx="${dIdx}" class="btn-del-dept px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition">Eliminar Depto</button>
+                    </div>
+                  </div>
+
+                  <div class="p-6 space-y-6">
+                    ${(dept.positions || []).length === 0 ? `<p class="text-sm text-slate-400 italic text-center py-4">Sin puestos creados aún.</p>` : ""}
+
+                    ${(dept.positions || []).map((pos, pIdx) => {
+                      const isCurrent = round && round.departmentId === dept.id && round.position.id === pos.id;
+                      const posVotes = state.votes.filter(v => (v.entries || []).some(e => e.positionId === pos.id)).length;
+                      return `
+                        <div class="rounded-2xl border-2 ${isCurrent ? "border-gold-500 bg-gold-50/40 shadow-sm" : "border-slate-200 bg-slate-50/60"} p-5">
+                          <div class="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
+                            <div class="flex items-center gap-2.5 flex-1 min-w-[240px]">
+                              <span class="text-xs font-extrabold px-2.5 py-1 rounded-md ${isCurrent ? "bg-gold-500 text-navy-950" : "bg-navy-100 text-navy-900"}">
+                                ${isCurrent ? "★ RONDA ACTUAL" : `Puesto ${pIdx + 1}`}
+                              </span>
+                              <input type="text" data-didx="${dIdx}" data-pidx="${pIdx}" value="${escapeHtml(pos.name)}" class="inp-pos-name font-bold text-base text-navy-900 bg-white px-3 py-1.5 rounded-xl border border-slate-300 focus:border-navy-900 focus:outline-none w-full max-w-sm" />
+                              <span class="text-xs font-semibold text-slate-500 whitespace-nowrap">(${posVotes} votos)</span>
+                            </div>
+
+                            <div class="flex flex-wrap items-center gap-2.5">
+                              <button type="button" data-dept-id="${dept.id}" data-pos-id="${pos.id}" class="btn-activate-round px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition ${isCurrent && cfg.status === "active" ? "bg-navy-900 text-gold-400" : "bg-emerald-600 hover:bg-emerald-700 text-white"}">
+                                ${isCurrent && cfg.status === "active" ? "✓ En Votación Ahora" : "▶ Activar esta Ronda"}
+                              </button>
+
+                              <label class="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-white px-3 py-1.5 rounded-xl border border-slate-200">
+                                <span>Máx. votos:</span>
+                                <input type="number" min="1" max="20" data-didx="${dIdx}" data-pidx="${pIdx}" value="${pos.maxSelections || 1}" class="inp-pos-max w-12 text-center font-bold text-navy-900 border border-slate-300 rounded-md py-0.5" />
+                              </label>
+
+                              <label class="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-white px-3 py-1.5 rounded-xl border border-slate-200 cursor-pointer">
+                                <input type="checkbox" data-didx="${dIdx}" data-pidx="${pIdx}" ${pos.allowBlank ? "checked" : ""} class="chk-pos-blank w-4 h-4 accent-navy-900" />
+                                <span>Voto en Blanco</span>
+                              </label>
+
+                              <button data-didx="${dIdx}" data-pidx="${pIdx}" data-dir="-1" class="btn-move-pos p-1.5 rounded-lg bg-white border border-slate-300 text-xs disabled:opacity-40" ${pIdx === 0 ? "disabled" : ""}>↑</button>
+                              <button data-didx="${dIdx}" data-pidx="${pIdx}" data-dir="1" class="btn-move-pos p-1.5 rounded-lg bg-white border border-slate-300 text-xs disabled:opacity-40" ${pIdx === dept.positions.length - 1 ? "disabled" : ""}>↓</button>
+                              <button data-didx="${dIdx}" data-pidx="${pIdx}" class="btn-del-pos px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold border border-rose-200">Eliminar</button>
+                            </div>
+                          </div>
+
+                          <!-- Candidatos del Puesto -->
+                          <div class="mt-4">
+                            <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-4">
+                              ${(pos.candidates || []).map((cand, cIdx) => `
+                                <div class="flex items-center gap-2 bg-white p-2.5 rounded-xl border border-slate-200">
+                                  <span class="text-xs font-bold text-slate-400 w-5 text-center">${cIdx + 1}.</span>
+                                  <input type="text" data-didx="${dIdx}" data-pidx="${pIdx}" data-cidx="${cIdx}" value="${escapeHtml(cand.name)}" class="inp-cand-name flex-1 text-sm font-semibold text-navy-900 bg-transparent border-b border-transparent focus:border-navy-900 focus:outline-none px-1 py-0.5" />
+                                  <button data-didx="${dIdx}" data-pidx="${pIdx}" data-cidx="${cIdx}" data-dir="-1" class="btn-move-cand text-slate-400 hover:text-navy-900 px-1 text-xs disabled:opacity-30" ${cIdx === 0 ? "disabled" : ""}>↑</button>
+                                  <button data-didx="${dIdx}" data-pidx="${pIdx}" data-cidx="${cIdx}" data-dir="1" class="btn-move-cand text-slate-400 hover:text-navy-900 px-1 text-xs disabled:opacity-30" ${cIdx === pos.candidates.length - 1 ? "disabled" : ""}>↓</button>
+                                  <button data-didx="${dIdx}" data-pidx="${pIdx}" data-cidx="${cIdx}" class="btn-del-cand text-rose-500 hover:text-rose-700 px-1.5 font-bold text-sm">×</button>
+                                </div>
+                              `).join("")}
+                            </div>
+
+                            <div class="flex gap-2 max-w-md">
+                              <input type="text" id="new-cand-${dIdx}-${pIdx}" data-didx="${dIdx}" data-pidx="${pIdx}" placeholder="Nombre del candidato..." class="inp-new-cand flex-1 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-sm focus:border-navy-900 focus:outline-none" />
+                              <button data-didx="${dIdx}" data-pidx="${pIdx}" class="btn-add-cand px-4 py-2 rounded-xl bg-navy-900 hover:bg-navy-800 text-white font-bold text-xs transition shrink-0">
+                                + Agregar Candidato
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      `;
+                    }).join("")}
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }
+
+      function renderAdminResultsTab() {
+        const stats = computeStatistics();
+        const cfg = state.config;
+
+        const filtered = stats.breakdown.filter((item) => {
+          if (state.resultsFilter.deptId !== "ALL" && item.departmentId !== state.resultsFilter.deptId) return false;
+          if (state.resultsFilter.posId !== "ALL" && item.positionId !== state.resultsFilter.posId) return false;
+          return true;
+        });
+
+        const posOptions = (cfg.departments || [])
+          .filter(d => state.resultsFilter.deptId === "ALL" || d.id === state.resultsFilter.deptId)
+          .flatMap(d => (d.positions || []).map(p => ({ ...p, deptName: d.name })));
+
+        return `
+          <div class="space-y-6 animate-enter">
+            <!-- Métricas Superiores -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+                <span class="text-xs font-bold uppercase tracking-wider text-slate-400">Votos Registrados</span>
+                <p class="text-3xl font-extrabold text-navy-900 mt-1">${stats.totalBallots}</p>
+                <span class="text-xs text-slate-500 mt-1 block">Boletas anónimas recibidas</span>
+              </div>
+              <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+                <span class="text-xs font-bold uppercase tracking-wider text-slate-400">Marcas Totales</span>
+                <p class="text-3xl font-extrabold text-navy-800 mt-1">${stats.totalSelections}</p>
+                <span class="text-xs text-slate-500 mt-1 block">Acumulado en todos los puestos</span>
+              </div>
+              <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+                <span class="text-xs font-bold uppercase tracking-wider text-slate-400">Votos en Blanco</span>
+                <p class="text-3xl font-extrabold text-amber-600 mt-1">${stats.totalBlanks}</p>
+                <span class="text-xs text-slate-500 mt-1 block">Total en blanco</span>
+              </div>
+              <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
+                <span class="text-xs font-bold uppercase tracking-wider text-slate-400">Exportar Actas Oficiales</span>
+                <div class="flex gap-2 mt-3">
+                  <button id="btn-export-excel" class="flex-1 py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow transition">
+                    Excel (.xlsx)
+                  </button>
+                  <button id="btn-export-pdf" class="flex-1 py-2.5 px-3 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-bold text-xs shadow transition">
+                    PDF Oficial
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Filtros y Reinicio -->
+            <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-4">
+              <div class="flex flex-wrap items-center gap-3">
+                <select id="filter-dept" class="px-3.5 py-2 rounded-xl border border-slate-300 text-sm font-semibold text-navy-900 bg-white">
+                  <option value="ALL">Todos los Departamentos</option>
+                  ${(cfg.departments || []).map(d => `<option value="${d.id}" ${state.resultsFilter.deptId === d.id ? "selected" : ""}>${escapeHtml(d.name)}</option>`).join("")}
+                </select>
+                <select id="filter-pos" class="px-3.5 py-2 rounded-xl border border-slate-300 text-sm font-semibold text-navy-900 bg-white">
+                  <option value="ALL">Todos los Puestos</option>
+                  ${posOptions.map(p => `<option value="${p.id}" ${state.resultsFilter.posId === p.id ? "selected" : ""}>${escapeHtml(p.deptName)} - ${escapeHtml(p.name)}</option>`).join("")}
+                </select>
+              </div>
+              <button id="btn-clear-votes" class="px-4 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition">
+                Reiniciar Urna a Cero
+              </button>
+            </div>
+
+            <!-- Resultados por Puesto -->
+            <div class="space-y-6">
+              ${filtered.map((item) => {
+                const sorted = [...item.rows].sort((a, b) => b.votes - a.votes);
+                const maxV = Math.max(...sorted.map(r => r.votes), 1);
+
+                return `
+                  <div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+                    <div class="bg-navy-900 text-white px-6 py-4 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span class="text-xs font-bold uppercase tracking-wider text-gold-400">${escapeHtml(item.departmentName)}</span>
+                        <h3 class="text-lg font-extrabold">${escapeHtml(item.positionName)}</h3>
+                      </div>
+                      <div class="text-right text-xs text-slate-300">
+                        <span class="block font-bold text-white text-sm">Total votos en puesto: ${item.totalVotes}</span>
+                        <span>Votos en blanco: ${item.blankVotes}</span>
+                      </div>
+                    </div>
+
+                    <div class="p-6 grid lg:grid-cols-2 gap-8 items-start">
+                      <div class="space-y-4">
+                        <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400">Gráfico de Resultados</h4>
+                        ${sorted.map((row, idx) => {
+                          const width = item.totalVotes > 0 ? Math.max((row.votes / maxV) * 100, 2) : 0;
+                          const isTop = idx === 0 && row.votes > 0 && !row.isBlank;
+                          return `
+                            <div>
+                              <div class="flex justify-between text-sm font-bold mb-1">
+                                <span class="${row.isBlank ? "text-slate-500 italic" : "text-navy-900"}">
+                                  ${escapeHtml(row.candidateName)}
+                                  ${isTop ? `<span class="ml-2 px-2 py-0.5 text-[10px] rounded-full bg-gold-100 text-gold-600 border border-gold-400">MAYORÍA</span>` : ""}
+                                </span>
+                                <span class="text-navy-900">${row.votes} <span class="text-slate-400 font-normal">(${row.percentage.toFixed(1)}%)</span></span>
+                              </div>
+                              <div class="w-full h-4 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                                <div class="h-full rounded-full transition-all duration-300 ${row.isBlank ? "bg-slate-400" : (isTop ? "bg-gold-500" : "bg-navy-800")}" style="width: ${width}%"></div>
+                              </div>
+                            </div>
+                          `;
+                        }).join("")}
+                      </div>
+
+                      <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                        <table class="w-full text-sm text-left">
+                          <thead class="bg-slate-50 text-slate-600 text-xs uppercase font-bold border-b border-slate-200">
+                            <tr>
+                              <th class="px-4 py-3">Candidato / Opción</th>
+                              <th class="px-4 py-3 text-right">Votos</th>
+                              <th class="px-4 py-3 text-right">Porcentaje</th>
+                            </tr>
+                          </thead>
+                          <tbody class="divide-y divide-slate-100">
+                            ${sorted.map(row => `
+                              <tr class="hover:bg-slate-50">
+                                <td class="px-4 py-3 font-semibold ${row.isBlank ? "text-slate-500 italic" : "text-navy-900"}">${escapeHtml(row.candidateName)}</td>
+                                <td class="px-4 py-3 text-right font-bold text-navy-900">${row.votes}</td>
+                                <td class="px-4 py-3 text-right font-semibold text-slate-600">${row.percentage.toFixed(2)}%</td>
+                              </tr>
+                            `).join("")}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        `;
+      }
+
+      function renderAdminSheetsTab(kioskUrl) {
+        const url = state.config?.googleAppsScriptUrl || "";
+        return `
+          <div class="space-y-8 animate-enter">
+            <!-- Conexión Google Sheets -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-xs p-6">
+              <h2 class="text-xl font-extrabold text-navy-900">Conexión en Tiempo Real con Google Sheets</h2>
+              <p class="text-sm text-slate-600 mt-1">
+                Pegue la URL de su aplicación web de Google Apps Script para registrar automáticamente todos los votos en las pestañas <strong>CONFIGURACIÓN</strong>, <strong>REGISTRO DE VOTOS</strong> y <strong>RESULTADOS</strong>.
+              </p>
+
+              <div class="mt-5 flex flex-col sm:flex-row gap-3">
+                <input type="url" id="inp-sheets-url" value="${escapeHtml(url)}" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-navy-900 focus:outline-none text-sm font-mono" />
+                <button id="btn-save-sheets" class="px-5 py-3 rounded-xl bg-navy-900 hover:bg-navy-800 text-white font-bold text-sm transition shrink-0">
+                  Guardar URL
+                </button>
+                <button id="btn-sync-sheets" class="px-5 py-3 rounded-xl bg-gold-500 hover:bg-gold-600 text-navy-950 font-bold text-sm transition shrink-0" ${state.sheetsSyncing ? "disabled" : ""}>
+                  ${state.sheetsSyncing ? "Conectando..." : "Probar y Sincronizar"}
+                </button>
+              </div>
+
+              ${state.sheetsStatusMsg ? `
+                <div class="mt-4 p-4 rounded-xl border text-sm ${state.sheetsStatusMsg.ok ? "bg-emerald-50 border-emerald-300 text-emerald-900" : "bg-rose-50 border-rose-300 text-rose-900"}">
+                  <strong>[${state.sheetsStatusMsg.time}]</strong> ${escapeHtml(state.sheetsStatusMsg.text)}
+                </div>
+              ` : ""}
+            </div>
+
+            <!-- Instrucciones Rápidas -->
+            <div class="grid md:grid-cols-2 gap-6">
+              <div class="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">
+                <span class="px-2.5 py-1 rounded-md bg-navy-900 text-gold-400 text-xs font-bold">GUÍA GOOGLE SHEETS</span>
+                <h3 class="font-bold text-navy-900 text-base pt-1">Cómo conectar su hoja de cálculo</h3>
+                <ol class="text-sm text-slate-600 space-y-1.5 list-decimal list-inside">
+                  <li>Abra <strong>Google Sheets</strong> y cree una hoja nueva.</li>
+                  <li>Entre en <strong>Extensiones &gt; Apps Script</strong> y pegue el código de abajo.</li>
+                  <li>Haga clic en <strong>Implementar &gt; Nueva implementación</strong>, tipo <strong>Aplicación web</strong>, ejecutar como <strong>Yo</strong> y acceso para <strong>Cualquier persona</strong>.</li>
+                  <li>Copie la URL generada, péguela arriba y presione <strong>Probar y Sincronizar</strong>.</li>
+                </ol>
+              </div>
+
+              <div class="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">
+                <span class="px-2.5 py-1 rounded-md bg-navy-900 text-gold-400 text-xs font-bold">TABLETS ANDROID</span>
+                <h3 class="font-bold text-navy-900 text-base pt-1">Configurar múltiples pantallas de votación</h3>
+                <ol class="text-sm text-slate-600 space-y-1.5 list-decimal list-inside">
+                  <li>Abra Chrome en cada tablet Android e ingrese al enlace público: <code class="block bg-slate-100 p-2 rounded-lg text-xs mt-1 break-all border">${escapeHtml(kioskUrl)}</code></li>
+                  <li>Toque el menú (⋮) &gt; <strong>Agregar a la pantalla principal</strong> para modo pantalla completa.</li>
+                  <li>Active <strong>Fijar pantalla</strong> en Ajustes de Seguridad de Android para bloquear la salida.</li>
+                </ol>
+              </div>
+            </div>
+
+            <!-- Código Apps Script -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+              <div class="bg-navy-900 text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 class="font-bold text-base">Código de Google Apps Script</h3>
+                  <p class="text-xs text-slate-300">Incluye bloqueo de concurrencia (LockService) y protección contra votos duplicados.</p>
+                </div>
+                <button id="btn-copy-script" class="px-4 py-2 rounded-xl bg-gold-500 hover:bg-gold-600 text-navy-950 font-bold text-xs shadow transition">
+                  Copiar Código Completo
+                </button>
+              </div>
+              <div class="p-4 bg-slate-900 text-slate-100 overflow-x-auto max-h-[420px]">
+                <pre class="text-xs font-mono leading-relaxed"><code>${escapeHtml(GOOGLE_APPS_SCRIPT_TEMPLATE)}</code></pre>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function bindAdminEvents() {
+        // Navegación de pestañas
+        document.querySelectorAll(".admin-tab-btn").forEach(btn => {
+          btn.addEventListener("click", () => {
+            state.adminTab = btn.dataset.tab;
+            render();
+          });
+        });
+
+        document.getElementById("btn-copy-kiosk-url")?.addEventListener("click", () => {
+          copyToClipboard(getPublicKioskUrl(), "Enlace público para tablets copiado al portapapeles.");
+        });
+
+        document.getElementById("btn-open-kiosk-preview")?.addEventListener("click", () => {
+          window.open(getPublicKioskUrl(), "_blank");
+        });
+
+        document.getElementById("btn-open-kiosk-preview")?.addEventListener("click", () => {
+          const kioskUrl = `${window.location.origin}${window.location.pathname}?mode=kiosk`;
+          window.open(kioskUrl, "_blank");
+        });
+
+        document.getElementById("btn-admin-logout")?.addEventListener("click", () => {
+          state.adminAuthenticated = false;
+          state.view = "admin-login";
+          render();
+        });
+
+        // Control de Ronda Activa
+        document.getElementById("sel-round-dept")?.addEventListener("change", (e) => {
+          const deptId = e.target.value;
+          const dept = (state.config.departments || []).find(d => d.id === deptId);
+          state.config.activeDepartmentId = deptId;
+          state.config.activePositionId = dept && dept.positions && dept.positions[0] ? dept.positions[0].id : "";
+          state.config.status = "paused";
+          applyIncomingConfig(state.config, true);
+        });
+
+        document.getElementById("sel-round-pos")?.addEventListener("change", (e) => {
+          state.config.activePositionId = e.target.value;
+          state.config.status = "paused";
+          applyIncomingConfig(state.config, true);
+        });
+
+        document.getElementById("btn-next-round")?.addEventListener("click", () => {
+          const round = getCurrentRound();
+          if (!round || !round.nextRound) return;
+          state.config.activeDepartmentId = round.nextRound.departmentId;
+          state.config.activePositionId = round.nextRound.position.id;
+          state.config.status = "paused";
+          applyIncomingConfig(state.config, true);
+          showToast(`Ronda preparada: ${round.nextRound.departmentName} — ${round.nextRound.position.name}`, "info");
+        });
+
+        document.querySelectorAll(".btn-status").forEach(btn => {
+          btn.addEventListener("click", () => {
+            state.config.status = btn.dataset.status;
+            applyIncomingConfig(state.config, true);
+            showToast("Estado de la ronda actualizado.", "success");
+          });
+        });
+
+        document.querySelectorAll(".btn-activate-round").forEach(btn => {
+          btn.addEventListener("click", () => {
+            state.config.activeDepartmentId = btn.dataset.deptId;
+            state.config.activePositionId = btn.dataset.posId;
+            state.config.status = "active";
+            applyIncomingConfig(state.config, true);
+            showToast("Ronda activada en las pantallas de votación.", "success");
+          });
+        });
+
+        // Nombre y contraseña
+        document.getElementById("btn-save-name")?.addEventListener("click", () => {
+          const val = document.getElementById("inp-election-name")?.value.trim();
+          if (!val) return showToast("Escriba un nombre válido.", "warning");
+          state.config.electionName = val;
+          applyIncomingConfig(state.config, true);
+          showToast("Nombre de la elección actualizado.", "success");
+        });
+
+        document.getElementById("btn-save-pass")?.addEventListener("click", () => {
+          const val = document.getElementById("inp-new-pass")?.value.trim();
+          if (val.length < 4) return showToast("La contraseña debe tener al menos 4 caracteres.", "warning");
+          state.config.adminPassword = val;
+          applyIncomingConfig(state.config, true);
+          document.getElementById("inp-new-pass").value = "";
+          showToast("Contraseña actualizada.", "success");
+        });
+
+        document.getElementById("btn-new-election")?.addEventListener("click", () => {
+          showConfirmModal(
+            "Crear Nueva Elección",
+            "¿Desea iniciar una elección limpia desde cero?",
+            () => {
+              const dId = "dept_" + Date.now();
+              const pId = "pos_" + Date.now();
+              state.config.electionName = "Nueva Elección Institucional";
+              state.config.status = "paused";
+              state.config.activeDepartmentId = dId;
+              state.config.activePositionId = pId;
+              state.config.departments = [{
+                id: dId,
+                name: "Departamento Principal",
+                positions: [{ id: pId, name: "Puesto 1", maxSelections: 1, allowBlank: true, candidates: [] }]
+              }];
+              applyIncomingConfig(state.config, true);
+              showToast("Nueva elección creada.", "success");
+            }
+          );
+        });
+
+        document.getElementById("btn-restore-sample")?.addEventListener("click", () => {
+          showConfirmModal(
+            "Cargar Ejemplo Institucional",
+            "Se cargarán los departamentos Junta Directiva y Evangelismo con candidatos de ejemplo. ¿Continuar?",
+            () => {
+              const def = buildDefaultConfig();
+              def.adminPassword = state.config.adminPassword;
+              def.googleAppsScriptUrl = state.config.googleAppsScriptUrl;
+              applyIncomingConfig(def, true);
+              showToast("Plantilla institucional cargada.", "success");
+            }
+          );
+        });
+
+        // CRUD Departamentos
+        document.getElementById("btn-add-dept")?.addEventListener("click", () => {
+          state.config.departments.push({
+            id: "dept_" + generateUUID().slice(0, 8),
+            name: `Departamento ${state.config.departments.length + 1}`,
+            positions: []
+          });
+          applyIncomingConfig(state.config, true);
+        });
+
+        document.querySelectorAll(".inp-dept-name").forEach(inp => {
+          inp.addEventListener("change", (e) => {
+            const idx = Number(e.target.dataset.didx);
+            state.config.departments[idx].name = e.target.value.trim() || "Departamento";
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".btn-move-dept").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const idx = Number(btn.dataset.didx);
+            const target = idx + Number(btn.dataset.dir);
+            const arr = state.config.departments;
+            if (target < 0 || target >= arr.length) return;
+            [arr[idx], arr[target]] = [arr[target], arr[idx]];
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".btn-del-dept").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const idx = Number(btn.dataset.didx);
+            const name = state.config.departments[idx].name;
+            showConfirmModal("Eliminar Departamento", `¿Eliminar "${name}" y todos sus puestos?`, () => {
+              state.config.departments.splice(idx, 1);
+              applyIncomingConfig(state.config, true);
+            }, "Eliminar", true);
+          });
+        });
+
+        // CRUD Puestos
+        document.querySelectorAll(".btn-add-pos").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const dIdx = Number(btn.dataset.didx);
+            const dept = state.config.departments[dIdx];
+            const pId = "pos_" + generateUUID().slice(0, 8);
+            dept.positions.push({
+              id: pId,
+              name: "Nuevo Puesto",
+              maxSelections: 1,
+              allowBlank: true,
+              candidates: []
+            });
+            if (!state.config.activePositionId) {
+              state.config.activeDepartmentId = dept.id;
+              state.config.activePositionId = pId;
+            }
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".inp-pos-name").forEach(inp => {
+          inp.addEventListener("change", (e) => {
+            const dIdx = Number(e.target.dataset.didx);
+            const pIdx = Number(e.target.dataset.pidx);
+            state.config.departments[dIdx].positions[pIdx].name = e.target.value.trim() || "Puesto";
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".inp-pos-max").forEach(inp => {
+          inp.addEventListener("change", (e) => {
+            const dIdx = Number(e.target.dataset.didx);
+            const pIdx = Number(e.target.dataset.pidx);
+            state.config.departments[dIdx].positions[pIdx].maxSelections = Math.max(1, Number(e.target.value) || 1);
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".chk-pos-blank").forEach(chk => {
+          chk.addEventListener("change", (e) => {
+            const dIdx = Number(e.target.dataset.didx);
+            const pIdx = Number(e.target.dataset.pidx);
+            state.config.departments[dIdx].positions[pIdx].allowBlank = e.target.checked;
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".btn-move-pos").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const dIdx = Number(btn.dataset.didx);
+            const pIdx = Number(btn.dataset.pidx);
+            const target = pIdx + Number(btn.dataset.dir);
+            const arr = state.config.departments[dIdx].positions;
+            if (target < 0 || target >= arr.length) return;
+            [arr[pIdx], arr[target]] = [arr[target], arr[pIdx]];
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".btn-del-pos").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const dIdx = Number(btn.dataset.didx);
+            const pIdx = Number(btn.dataset.pidx);
+            const name = state.config.departments[dIdx].positions[pIdx].name;
+            showConfirmModal("Eliminar Puesto", `¿Eliminar el puesto "${name}"?`, () => {
+              state.config.departments[dIdx].positions.splice(pIdx, 1);
+              applyIncomingConfig(state.config, true);
+            }, "Eliminar", true);
+          });
+        });
+
+        // CRUD Candidatos
+        const addCandidate = (dIdx, pIdx) => {
+          const inp = document.getElementById(`new-cand-${dIdx}-${pIdx}`);
+          const name = (inp?.value || "").trim();
+          if (!name) return showToast("Escriba el nombre del candidato.", "warning");
+          state.config.departments[dIdx].positions[pIdx].candidates.push({
+            id: "cand_" + generateUUID().slice(0, 8),
+            name
+          });
+          applyIncomingConfig(state.config, true);
+        };
+
+        document.querySelectorAll(".btn-add-cand").forEach(btn => {
+          btn.addEventListener("click", () => addCandidate(Number(btn.dataset.didx), Number(btn.dataset.pidx)));
+        });
+
+        document.querySelectorAll(".inp-new-cand").forEach(inp => {
+          inp.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              addCandidate(Number(inp.dataset.didx), Number(inp.dataset.pidx));
+            }
+          });
+        });
+
+        document.querySelectorAll(".inp-cand-name").forEach(inp => {
+          inp.addEventListener("change", (e) => {
+            const dIdx = Number(e.target.dataset.didx);
+            const pIdx = Number(e.target.dataset.pidx);
+            const cIdx = Number(e.target.dataset.cidx);
+            state.config.departments[dIdx].positions[pIdx].candidates[cIdx].name = e.target.value.trim() || "Candidato";
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".btn-move-cand").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const dIdx = Number(btn.dataset.didx);
+            const pIdx = Number(btn.dataset.pidx);
+            const cIdx = Number(btn.dataset.cidx);
+            const target = cIdx + Number(btn.dataset.dir);
+            const arr = state.config.departments[dIdx].positions[pIdx].candidates;
+            if (target < 0 || target >= arr.length) return;
+            [arr[cIdx], arr[target]] = [arr[target], arr[cIdx]];
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        document.querySelectorAll(".btn-del-cand").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const dIdx = Number(btn.dataset.didx);
+            const pIdx = Number(btn.dataset.pidx);
+            const cIdx = Number(btn.dataset.cidx);
+            state.config.departments[dIdx].positions[pIdx].candidates.splice(cIdx, 1);
+            applyIncomingConfig(state.config, true);
+          });
+        });
+
+        // Resultados y Exportación
+        document.getElementById("filter-dept")?.addEventListener("change", (e) => {
+          state.resultsFilter.deptId = e.target.value;
+          state.resultsFilter.posId = "ALL";
+          render();
+        });
+
+        document.getElementById("filter-pos")?.addEventListener("change", (e) => {
+          state.resultsFilter.posId = e.target.value;
+          render();
+        });
+
+        document.getElementById("btn-export-excel")?.addEventListener("click", exportExcel);
+        document.getElementById("btn-export-pdf")?.addEventListener("click", exportPDF);
+
+        document.getElementById("btn-clear-votes")?.addEventListener("click", () => {
+          showConfirmModal(
+            "Reiniciar Urna Electoral",
+            "Esta acción borrará los votos acumulados localmente y en la nube para comenzar un nuevo conteo en cero. ¿Continuar?",
+            async () => {
+              state.votes = [];
+              saveLocalVotes([], true);
+              if (cloudSyncHook.clearVotes) await cloudSyncHook.clearVotes();
+              showToast("Urna electoral reiniciada a cero.", "success");
+              render();
+            },
+            "Sí, Reiniciar",
+            true
+          );
+        });
+
+        // Google Sheets
+        document.getElementById("btn-save-sheets")?.addEventListener("click", () => {
+          const val = document.getElementById("inp-sheets-url")?.value.trim() || "";
+          state.config.googleAppsScriptUrl = val;
+          applyIncomingConfig(state.config, true);
+          showToast("URL de Google Sheets guardada.", "success");
+        });
+
+        document.getElementById("btn-sync-sheets")?.addEventListener("click", () => {
+          const val = document.getElementById("inp-sheets-url")?.value.trim() || "";
+          state.config.googleAppsScriptUrl = val;
+          applyIncomingConfig(state.config, true);
+          syncConfigWithGoogleSheets();
+        });
+
+        document.getElementById("btn-copy-script")?.addEventListener("click", () => {
+          copyToClipboard(GOOGLE_APPS_SCRIPT_TEMPLATE, "Código de Google Apps Script copiado.");
+        });
+      }
+
+      // --- VISTA 4: PANTALLA PÚBLICA DE VOTACIÓN (TABLET KIOSCO) ---
+      function renderKioskView() {
+        const cfg = state.config;
+        const round = getCurrentRound();
+        const k = state.kiosk;
+
+        return `
+          <div class="min-h-screen flex flex-col bg-slate-50 select-none">
+            <!-- Encabezado Institucional Limpio (Cero botones administrativos) -->
+            <header class="bg-navy-900 text-white border-b-4 border-gold-500 shadow-lg">
+              <div class="max-w-5xl mx-auto px-6 py-5 flex items-center justify-center sm:justify-between gap-4">
+                <div class="flex items-center gap-4">
+                  ${getLogoSVG("w-14 h-14 sm:w-16 sm:h-16")}
+                  <div>
+                    <span class="text-[11px] sm:text-xs font-bold uppercase tracking-widest text-gold-400 block">Sistema Electrónico de Votación</span>
+                    <h1 class="text-lg sm:text-2xl font-extrabold tracking-tight leading-tight">Centro de Capacitación Iglesia de Dios Pentecostal M.I.</h1>
+                  </div>
+                </div>
+              </div>
+            </header>
+
+            <!-- Área Central de Votación -->
+            <main class="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-8 flex flex-col justify-center">
+              ${k.step === "welcome" ? renderKioskWelcome(cfg, round) : ""}
+              ${(k.step === "voting" || k.step === "submitting") ? renderKioskBallot(round) : ""}
+              ${k.step === "thanks" ? renderKioskThanks(round) : ""}
+            </main>
+
+            <footer class="py-3 text-center text-xs text-slate-400 bg-white border-t border-slate-200">
+              Voto Secreto y Anónimo &bull; Centro de Capacitación Iglesia de Dios Pentecostal M.I.
+            </footer>
+          </div>
+        `;
+      }
+
+      function renderKioskWelcome(cfg, round) {
+        const isOpen = cfg.status === "active" && round && round.position;
+        return `
+          <div class="bg-white rounded-3xl shadow-xl border border-slate-200 p-8 sm:p-14 text-center animate-enter">
+            <div class="flex justify-center mb-6">
+              ${getLogoSVG("w-24 h-24")}
+            </div>
+
+            <span class="inline-block px-4 py-1.5 rounded-full bg-navy-50 text-navy-900 font-bold text-xs uppercase tracking-widest border border-navy-100 mb-3">
+              ${escapeHtml(cfg.electionName)}
+            </span>
+
+            ${isOpen ? `
+              <div class="mt-2">
+                <p class="text-sm font-bold uppercase tracking-wider text-gold-600">
+                  Departamento: ${escapeHtml(round.departmentName)}
+                </p>
+                <h2 class="text-2xl sm:text-4xl font-extrabold text-navy-900 leading-tight mt-1">
+                  Puesto a Elegir: ${escapeHtml(round.position.name)}
+                </h2>
+              </div>
+
+              <p class="text-slate-600 text-base sm:text-lg max-w-xl mx-auto mt-4 leading-relaxed">
+                Presione el botón inferior para emitir su voto en esta ronda. Su participación es completamente confidencial.
+              </p>
+
+              <div class="mt-10">
+                <button id="btn-kiosk-start" type="button" class="w-full sm:w-auto min-w-[300px] py-5 px-10 rounded-2xl bg-navy-900 hover:bg-navy-800 active:scale-[0.99] text-white font-extrabold text-xl sm:text-2xl shadow-xl border-b-4 border-gold-500 transition">
+                  INICIAR VOTACIÓN
+                </button>
+              </div>
+            ` : `
+              <h2 class="text-2xl sm:text-3xl font-extrabold text-navy-900 mt-1">
+                ${round ? escapeHtml(round.departmentName) : "Jornada Electoral"}
+              </h2>
+              <div class="mt-8 p-6 rounded-2xl bg-amber-50 border-2 border-amber-200 max-w-lg mx-auto">
+                <p class="text-amber-900 font-bold text-lg">
+                  ${cfg.status === "finished" ? "La jornada electoral ha finalizado." : "Esperando apertura de la siguiente ronda..."}
+                </p>
+                <p class="text-amber-800 text-sm mt-1">
+                  Esta pantalla se habilitará automáticamente en cuanto la mesa directiva abra la votación para el siguiente puesto.
+                </p>
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      function renderKioskBallot(round) {
+        if (!round || !round.position) return "";
+        const pos = round.position;
+        const maxSel = pos.maxSelections || 1;
+        const selected = state.kiosk.selections || [];
+        const isSubmitting = state.kiosk.step === "submitting";
+
+        return `
+          <div class="bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden animate-enter">
+            <div class="bg-navy-50 px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <span class="inline-block px-3.5 py-1 rounded-lg bg-gold-100 text-navy-950 font-extrabold text-xs uppercase tracking-wider border border-gold-400">
+                DEPARTAMENTO: ${escapeHtml(round.departmentName)}
+              </span>
+              <span class="text-xs font-bold text-navy-800">
+                RONDA ${round.index + 1} DE ${round.total}
+              </span>
+            </div>
+
+            <div class="p-6 sm:p-8">
+              ${state.kiosk.errorMessage ? `
+                <div class="mb-6 p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-800 text-sm font-semibold text-center">
+                  ${escapeHtml(state.kiosk.errorMessage)}
+                </div>
+              ` : ""}
+
+              <div class="mb-6">
+                <h2 class="text-2xl sm:text-3xl font-extrabold text-navy-900">
+                  Puesto: ${escapeHtml(pos.name)}
+                </h2>
+                <p class="text-slate-600 text-sm sm:text-base mt-1">
+                  ${maxSel === 1
+                    ? 'Toque el recuadro de <strong>1 candidato</strong> y luego presione <strong>ENVIAR VOTO</strong>.'
+                    : `Puede seleccionar hasta <strong>${maxSel} candidatos</strong> (${selected.filter(id => id !== "__BLANK__").length} seleccionados).`}
+                </p>
+              </div>
+
+              <div class="grid sm:grid-cols-2 gap-4">
+                ${(pos.candidates || []).map((cand) => {
+                  const isSel = selected.includes(cand.id);
+                  return `
+                    <button
+                      type="button"
+                      data-cand-id="${cand.id}"
+                      ${isSubmitting ? "disabled" : ""}
+                      class="kiosk-cand-btn text-left p-5 sm:p-6 rounded-2xl border-2 transition flex items-center justify-between gap-4 active:scale-[0.99] disabled:opacity-60 ${
+                        isSel
+                          ? "border-navy-900 bg-navy-50 shadow-md ring-2 ring-gold-500"
+                          : "border-slate-200 bg-white hover:border-navy-700 hover:bg-slate-50"
+                      }"
+                    >
+                      <span class="text-lg sm:text-xl font-bold text-navy-900 leading-snug">${escapeHtml(cand.name)}</span>
+                      <span class="w-9 h-9 rounded-full flex items-center justify-center shrink-0 border-2 transition ${
+                        isSel ? "bg-navy-900 border-navy-900 text-gold-400" : "border-slate-300 bg-white text-transparent"
+                      }">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>
+                        </svg>
+                      </span>
+                    </button>
+                  `;
+                }).join("")}
+
+                ${pos.allowBlank ? `
+                  <button
+                    type="button"
+                    id="btn-kiosk-blank"
+                    ${isSubmitting ? "disabled" : ""}
+                    class="text-left p-5 sm:p-6 rounded-2xl border-2 border-dashed transition flex items-center justify-between gap-4 active:scale-[0.99] disabled:opacity-60 ${
+                      selected.includes("__BLANK__")
+                        ? "border-slate-700 bg-slate-100 shadow-md ring-2 ring-slate-400"
+                        : "border-slate-300 bg-slate-50/50 hover:border-slate-500"
+                    }"
+                  >
+                    <div>
+                      <span class="text-lg font-bold text-slate-700 block">Voto en Blanco</span>
+                      <span class="text-xs text-slate-500">Abstenerse en este puesto</span>
+                    </div>
+                    <span class="w-9 h-9 rounded-full flex items-center justify-center shrink-0 border-2 transition ${
+                      selected.includes("__BLANK__") ? "bg-slate-700 border-slate-700 text-white" : "border-slate-300 bg-white text-transparent"
+                    }">
+                      <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>
+                      </svg>
+                    </span>
+                  </button>
+                ` : ""}
+              </div>
+
+              <div class="mt-8 pt-6 border-t border-slate-100 flex items-center justify-between gap-4">
+                <button
+                  type="button"
+                  id="btn-kiosk-cancel"
+                  ${isSubmitting ? "disabled" : ""}
+                  class="py-4 px-6 rounded-2xl border-2 border-slate-300 text-slate-700 font-bold text-base hover:bg-slate-100 transition disabled:opacity-40"
+                >
+                  ← Cancelar
+                </button>
+
+                <button
+                  type="button"
+                  id="btn-kiosk-submit"
+                  class="flex-1 sm:flex-initial sm:min-w-[260px] py-5 px-8 sm:px-10 rounded-2xl bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-lg sm:text-xl shadow-xl border-b-4 border-emerald-950 transition flex items-center justify-center gap-3 disabled:opacity-40 disabled:cursor-not-allowed"
+                  ${(selected.length === 0 || isSubmitting) ? "disabled" : ""}
+                >
+                  ${isSubmitting ? `
+                    <span class="w-6 h-6 border-3 border-white border-t-transparent rounded-full animate-spin"></span>
+                    <span>ENVIANDO VOTO...</span>
+                  ` : `
+                    <span>ENVIAR VOTO</span>
+                  `}
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderKioskThanks(round) {
+        return `
+          <div class="bg-white rounded-3xl shadow-xl border border-slate-200 p-10 sm:p-16 text-center animate-enter">
+            <div class="w-24 h-24 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto mb-6 shadow-inner">
+              <svg class="w-14 h-14" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>
+              </svg>
+            </div>
+
+            <h2 class="text-3xl sm:text-4xl font-extrabold text-navy-900">¡Su Voto ha sido Registrado!</h2>
+            ${round ? `
+              <p class="text-sm font-bold uppercase tracking-wider text-gold-600 mt-2">
+                ${escapeHtml(round.departmentName)} &mdash; ${escapeHtml(round.position.name)}
+              </p>
+            ` : ""}
+            <p class="text-slate-600 text-lg max-w-md mx-auto mt-3">
+              Muchas gracias por su participación en las elecciones del <strong>Centro de Capacitación Iglesia de Dios Pentecostal M.I.</strong>
+            </p>
+
+            <div class="mt-8 inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-slate-100 text-slate-600 text-sm font-semibold">
+              <span>Reiniciando pantalla para el siguiente participante en</span>
+              <span id="kiosk-countdown" class="font-extrabold text-navy-900 text-base">${state.kiosk.countdown}</span>
+              <span>segundos...</span>
+            </div>
+          </div>
+        `;
+      }
+
+      function bindKioskEvents() {
+        const round = getCurrentRound();
+
+        document.getElementById("btn-kiosk-start")?.addEventListener("click", startVotingSession);
+
+        if (round && round.position) {
+          const maxSel = round.position.maxSelections || 1;
+          document.querySelectorAll(".kiosk-cand-btn").forEach(btn => {
+            btn.addEventListener("click", () => {
+              if (state.kiosk.step === "submitting") return;
+              toggleCandidate(btn.dataset.candId, maxSel, false);
+            });
+          });
+
+          document.getElementById("btn-kiosk-blank")?.addEventListener("click", () => {
+            if (state.kiosk.step === "submitting") return;
+            toggleCandidate("__BLANK__", maxSel, true);
+          });
+        }
+
+        document.getElementById("btn-kiosk-cancel")?.addEventListener("click", () => {
+          if (state.kiosk.step === "submitting") return;
+          resetKioskSession();
+        });
+
+        document.getElementById("btn-kiosk-submit")?.addEventListener("click", () => {
+          if (state.kiosk.step === "submitting") return;
+          submitVoteDirect();
+        });
+      }
+
+      // =========================================================================
+      // 12. ARRANQUE INMEDIATO SIN BLOQUEOS
+      // =========================================================================
+      render();
+      connectCloudInBackground();
+    })();
+  </script>
+</body>
+</html>
